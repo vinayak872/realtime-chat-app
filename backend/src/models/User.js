@@ -31,6 +31,11 @@ const User = sequelize.define(
       type: DataTypes.STRING(255),
       defaultValue: null,
     },
+    bio: {
+      type: DataTypes.STRING(255),
+      defaultValue: '',
+      allowNull: true,
+    },
     status: {
       type: DataTypes.ENUM('online', 'offline', 'away'),
       defaultValue: 'offline',

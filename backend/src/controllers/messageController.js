@@ -1,14 +1,43 @@
 import { Message, Chat } from '../models/index.js';
-import { Op, fn, col } from 'sequelize';
+import { Op } from 'sequelize';
+import { isEitherBlocked } from '../utils/blockUtils.js';
+import { resolveUploadedFileUrl } from '../utils/mediaStorage.js';
 
 export const sendMessage = async (req, res, next) => {
   try {
     const { chatId, content, fileUrl, fileType, fileName, replyTo } = req.body;
-    const senderId = req.user.userId;
+    const senderId = Number(req.user.userId);
 
     if (!chatId || (!content && !fileUrl)) {
       return res.status(400).json({ message: 'Invalid message data' });
     }
+
+    const chat = await Chat.findByPk(chatId);
+    if (!chat) {
+      return res.status(404).json({ message: 'Chat not found' });
+    }
+
+    if (Number(chat.user1Id) !== senderId && Number(chat.user2Id) !== senderId) {
+      return res.status(403).json({ message: 'Unauthorized access to this chat' });
+    }
+
+    if (chat.status !== 'accepted') {
+      return res.status(403).json({
+        message: 'Chat request must be accepted before sending messages',
+      });
+    }
+
+    const receiverId = Number(chat.user1Id) === senderId ? Number(chat.user2Id) : Number(chat.user1Id);
+    if (await isEitherBlocked(senderId, receiverId)) {
+      return res.status(403).json({
+        message: 'Cannot send message because one of you has blocked the other',
+      });
+    }
+
+    const expiresAt =
+      chat.disappearingSeconds > 0
+        ? new Date(Date.now() + chat.disappearingSeconds * 1000)
+        : null;
 
     const message = await Message.create({
       chatId,
@@ -21,6 +50,7 @@ export const sendMessage = async (req, res, next) => {
       reactions: '[]',
       isDeleted: false,
       isEdited: false,
+      expiresAt,
     });
 
     const io = req.app.get('io');
@@ -37,16 +67,13 @@ export const sendMessage = async (req, res, next) => {
         reactions: message.reactions,
         isDeleted: message.isDeleted,
         isEdited: message.isEdited,
+        expiresAt: message.expiresAt,
         createdAt: message.createdAt,
         isRead: false,
       };
 
-      const chat = await Chat.findByPk(chatId);
-      if (chat) {
-        const receiverId = chat.user1Id === senderId ? chat.user2Id : chat.user1Id;
-        io.to(`user:${senderId}`).to(`user:${String(senderId)}`).emit('message:new', messageData);
-        io.to(`user:${receiverId}`).to(`user:${String(receiverId)}`).emit('message:new', messageData);
-      }
+      io.to(`user:${senderId}`).to(`user:${String(senderId)}`).emit('message:new', messageData);
+      io.to(`user:${receiverId}`).to(`user:${String(receiverId)}`).emit('message:new', messageData);
     }
 
     res.status(201).json({
@@ -115,7 +142,7 @@ export const uploadFile = async (req, res, next) => {
       return res.status(400).json({ message: 'No file uploaded' });
     }
 
-    const fileUrl = `/uploads/${req.file.filename}`;
+    const fileUrl = await resolveUploadedFileUrl(req.file);
 
     res.status(200).json({
       message: 'File uploaded successfully',

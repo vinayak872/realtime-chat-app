@@ -6,12 +6,19 @@ export const ChatContext = createContext();
 export const ChatProvider = ({ children }) => {
   const { token } = useContext(AuthContext);
   const [chats, setChats] = useState([]);
+  const [groups, setGroups] = useState([]);
+  const [incomingRequests, setIncomingRequests] = useState([]);
+  const [outgoingRequests, setOutgoingRequests] = useState([]);
+  const [rejectedRequests, setRejectedRequests] = useState([]);
+  const [blockedByMe, setBlockedByMe] = useState([]);
+  const [blockedMe, setBlockedMe] = useState([]);
   const [currentChat, setCurrentChat] = useState(null);
   const [messages, setMessages] = useState([]);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
   const [users, setUsers] = useState([]);
   const [loading, setLoading] = useState(false);
   const [onlineUsers, setOnlineUsers] = useState([]);
-  const [typingUsers, setTypingUsers] = useState(new Set());
+  const [typingMap, setTypingMap] = useState({}); // { "direct:1" | "group:2": { userId: username } }
   const [unreadCounts, setUnreadCounts] = useState({});
   const [replyingTo, setReplyingTo] = useState(null);
   const [editingMessage, setEditingMessage] = useState(null);
@@ -30,11 +37,18 @@ export const ChatProvider = ({ children }) => {
 
   const addMessage = useCallback((message) => {
     setMessages((prev) => {
-      // Prevent duplicates
-      if (prev.some((m) => m.id === message.id)) {
+      if (prev.some((m) => Number(m.id) === Number(message.id))) {
         return prev;
       }
       return [...prev, message];
+    });
+  }, []);
+
+  const prependMessages = useCallback((olderMessages) => {
+    setMessages((prev) => {
+      const existingIds = new Set(prev.map((m) => Number(m.id)));
+      const uniqueOlder = olderMessages.filter((m) => !existingIds.has(Number(m.id)));
+      return [...uniqueOlder, ...prev];
     });
   }, []);
 
@@ -79,15 +93,19 @@ export const ChatProvider = ({ children }) => {
     );
   }, []);
 
-  const addTypingUser = useCallback((chatId, userId) => {
-    setTypingUsers((prev) => new Set([...prev, `${chatId}:${userId}`]));
+  const addTypingUser = useCallback((convKey, userId, username = 'Someone') => {
+    setTypingMap((prev) => ({
+      ...prev,
+      [convKey]: { ...(prev[convKey] || {}), [userId]: username },
+    }));
   }, []);
 
-  const removeTypingUser = useCallback((chatId, userId) => {
-    setTypingUsers((prev) => {
-      const newSet = new Set(prev);
-      newSet.delete(`${chatId}:${userId}`);
-      return newSet;
+  const removeTypingUser = useCallback((convKey, userId) => {
+    setTypingMap((prev) => {
+      if (!prev[convKey]) return prev;
+      const nextConv = { ...prev[convKey] };
+      delete nextConv[userId];
+      return { ...prev, [convKey]: nextConv };
     });
   }, []);
 
@@ -96,17 +114,32 @@ export const ChatProvider = ({ children }) => {
       value={{
         chats,
         setChats,
+        groups,
+        setGroups,
+        incomingRequests,
+        setIncomingRequests,
+        outgoingRequests,
+        setOutgoingRequests,
+        rejectedRequests,
+        setRejectedRequests,
+        blockedByMe,
+        setBlockedByMe,
+        blockedMe,
+        setBlockedMe,
         currentChat,
         setCurrentChat,
         messages,
         setMessages,
+        hasMoreMessages,
+        setHasMoreMessages,
+        prependMessages,
         users,
         setUsers,
         loading,
         setLoading,
         onlineUsers,
         setOnlineUsers,
-        typingUsers,
+        typingMap,
         addTypingUser,
         removeTypingUser,
         addMessage,

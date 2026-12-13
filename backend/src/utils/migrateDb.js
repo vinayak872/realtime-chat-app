@@ -1,5 +1,32 @@
 import sequelize from '../config/database.js';
 
+const TABLE_MIGRATIONS = [
+  {
+    tables: ['Users', 'users'],
+    columns: [{ name: 'bio', pgType: 'VARCHAR(255)', sqliteType: 'VARCHAR(255)', defaultValue: "''" }],
+  },
+  {
+    tables: ['Messages', 'messages'],
+    columns: [
+      { name: 'reactions', pgType: 'TEXT', sqliteType: 'TEXT', defaultValue: "'[]'" },
+      { name: 'replyTo', pgType: 'TEXT', sqliteType: 'TEXT', defaultValue: null },
+      { name: 'isDeleted', pgType: 'BOOLEAN', sqliteType: 'BOOLEAN', pgDefault: 'FALSE', sqliteDefault: '0' },
+      { name: 'isEdited', pgType: 'BOOLEAN', sqliteType: 'BOOLEAN', pgDefault: 'FALSE', sqliteDefault: '0' },
+      { name: 'expiresAt', pgType: 'TIMESTAMP WITH TIME ZONE', sqliteType: 'DATETIME', defaultValue: null },
+    ],
+  },
+  {
+    tables: ['Chats', 'chats'],
+    columns: [
+      { name: 'requesterId', pgType: 'INTEGER', sqliteType: 'INTEGER', defaultValue: null },
+      { name: 'status', pgType: 'VARCHAR(20)', sqliteType: 'VARCHAR(20)', defaultValue: "'accepted'" },
+      { name: 'disappearingSeconds', pgType: 'INTEGER', sqliteType: 'INTEGER', defaultValue: '0' },
+      { name: 'user1ClearedAt', pgType: 'TIMESTAMP WITH TIME ZONE', sqliteType: 'DATETIME', defaultValue: null },
+      { name: 'user2ClearedAt', pgType: 'TIMESTAMP WITH TIME ZONE', sqliteType: 'DATETIME', defaultValue: null },
+    ],
+  },
+];
+
 export const migrateDatabase = async () => {
   const summary = {
     dialect: sequelize.getDialect(),
@@ -13,81 +40,59 @@ export const migrateDatabase = async () => {
     console.log(`[Migration] Running database migration for dialect: ${dialect}...`);
 
     if (dialect === 'postgres') {
-      // In PostgreSQL, Sequelize defines 'Message' with table name "Messages" (quoted, case-sensitive).
-      // Column names in mixed-case ("replyTo", "isDeleted", "isEdited") must also be double-quoted.
-      // PostgreSQL requires native boolean literals (FALSE) rather than '0'.
-      const postgresColumns = [
-        { name: 'reactions', sql: `ALTER TABLE "Messages" ADD COLUMN IF NOT EXISTS "reactions" TEXT DEFAULT '[]';` },
-        { name: 'replyTo', sql: `ALTER TABLE "Messages" ADD COLUMN IF NOT EXISTS "replyTo" TEXT DEFAULT NULL;` },
-        { name: 'isDeleted', sql: `ALTER TABLE "Messages" ADD COLUMN IF NOT EXISTS "isDeleted" BOOLEAN DEFAULT FALSE;` },
-        { name: 'isEdited', sql: `ALTER TABLE "Messages" ADD COLUMN IF NOT EXISTS "isEdited" BOOLEAN DEFAULT FALSE;` },
-      ];
-
-      for (const col of postgresColumns) {
-        try {
-          await sequelize.query(col.sql);
-          console.log(`[Migration] ✓ Executed for "Messages": ${col.name}`);
-          summary.executed.push({ table: 'Messages', column: col.name });
-        } catch (err) {
-          console.warn(`[Migration] Warning for "Messages" column ${col.name}:`, err.message);
-          summary.errors.push({ table: 'Messages', column: col.name, error: err.message });
-        }
-      }
-
-      // Also alter lowercase "messages" if it exists in the schema
-      const lowercaseColumns = [
-        { name: 'reactions', sql: `ALTER TABLE IF EXISTS "messages" ADD COLUMN IF NOT EXISTS "reactions" TEXT DEFAULT '[]';` },
-        { name: 'replyTo', sql: `ALTER TABLE IF EXISTS "messages" ADD COLUMN IF NOT EXISTS "replyTo" TEXT DEFAULT NULL;` },
-        { name: 'isDeleted', sql: `ALTER TABLE IF EXISTS "messages" ADD COLUMN IF NOT EXISTS "isDeleted" BOOLEAN DEFAULT FALSE;` },
-        { name: 'isEdited', sql: `ALTER TABLE IF EXISTS "messages" ADD COLUMN IF NOT EXISTS "isEdited" BOOLEAN DEFAULT FALSE;` },
-      ];
-
-      for (const col of lowercaseColumns) {
-        try {
-          await sequelize.query(col.sql);
-        } catch (err) {
-          // ignore if table doesn't exist
+      for (const group of TABLE_MIGRATIONS) {
+        for (let i = 0; i < group.tables.length; i++) {
+          const tableName = group.tables[i];
+          const isLowercaseAlias = i > 0;
+          for (const col of group.columns) {
+            const def = col.pgDefault ?? col.defaultValue;
+            const defaultSql = def !== null && def !== undefined ? ` DEFAULT ${def}` : '';
+            const prefix = isLowercaseAlias ? 'ALTER TABLE IF EXISTS' : 'ALTER TABLE';
+            const sql = `${prefix} "${tableName}" ADD COLUMN IF NOT EXISTS "${col.name}" ${col.pgType}${defaultSql};`;
+            try {
+              await sequelize.query(sql);
+              if (!isLowercaseAlias) {
+                summary.executed.push({ table: tableName, column: col.name });
+              }
+            } catch (err) {
+              if (!isLowercaseAlias) {
+                console.warn(`[Migration] Warning for "${tableName}" column ${col.name}:`, err.message);
+                summary.errors.push({ table: tableName, column: col.name, error: err.message });
+              }
+            }
+          }
         }
       }
     } else {
-      // For SQLite / MySQL
       const queryInterface = sequelize.getQueryInterface();
-      const candidateTables = ['Messages', 'messages'];
+      for (const group of TABLE_MIGRATIONS) {
+        for (const tableName of group.tables) {
+          try {
+            const tableDesc = await queryInterface.describeTable(tableName);
+            const existingCols = Object.keys(tableDesc).map((c) => c.toLowerCase());
 
-      for (const tableName of candidateTables) {
-        try {
-          const tableDesc = await queryInterface.describeTable(tableName);
-          const existingCols = Object.keys(tableDesc).map((c) => c.toLowerCase());
-
-          const columnsToAdd = [
-            { name: 'reactions', type: 'TEXT', defaultValue: "'[]'" },
-            { name: 'replyTo', type: 'TEXT', defaultValue: null },
-            { name: 'isDeleted', type: 'BOOLEAN', defaultValue: '0' },
-            { name: 'isEdited', type: 'BOOLEAN', defaultValue: '0' },
-          ];
-
-          for (const col of columnsToAdd) {
-            if (!existingCols.includes(col.name.toLowerCase())) {
-              try {
-                const defaultClause =
-                  col.defaultValue !== null ? ` DEFAULT ${col.defaultValue}` : '';
-                await sequelize.query(
-                  `ALTER TABLE ${tableName} ADD COLUMN ${col.name} ${col.type}${defaultClause};`
-                );
-                console.log(`[Migration] ✓ Added column '${col.name}' to ${tableName}`);
-                summary.executed.push({ table: tableName, column: col.name });
-              } catch (err) {
-                console.warn(`[Migration] Warning adding column ${col.name} to ${tableName}:`, err.message);
-                summary.errors.push({ table: tableName, column: col.name, error: err.message });
+            for (const col of group.columns) {
+              if (!existingCols.includes(col.name.toLowerCase())) {
+                const def = col.sqliteDefault ?? col.defaultValue;
+                const defaultClause = def !== null && def !== undefined ? ` DEFAULT ${def}` : '';
+                try {
+                  await sequelize.query(
+                    `ALTER TABLE ${tableName} ADD COLUMN ${col.name} ${col.sqliteType}${defaultClause};`
+                  );
+                  console.log(`[Migration] ✓ Added column '${col.name}' to ${tableName}`);
+                  summary.executed.push({ table: tableName, column: col.name });
+                } catch (err) {
+                  console.warn(`[Migration] Warning adding column ${col.name} to ${tableName}:`, err.message);
+                  summary.errors.push({ table: tableName, column: col.name, error: err.message });
+                }
+              } else {
+                summary.skipped.push({ table: tableName, column: col.name });
               }
-            } else {
-              console.log(`[Migration] Column '${col.name}' already exists in ${tableName}`);
-              summary.skipped.push({ table: tableName, column: col.name });
             }
+            break;
+          } catch (err) {
+            // Table doesn't exist under this casing, try next candidate
           }
-          break; // Found and migrated table
-        } catch (err) {
-          // Table doesn't exist, try next candidate
         }
       }
     }

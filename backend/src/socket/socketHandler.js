@@ -1,10 +1,33 @@
-import { User, Message, Chat } from '../models/index.js';
+import { Op } from 'sequelize';
+import { User, Message, Chat, Group, GroupMember, GroupMessage } from '../models/index.js';
 import { verifyToken } from '../utils/jwt.js';
+import { isEitherBlocked } from '../utils/blockUtils.js';
+
+const getAcceptedChat = async (chatId, userId) => {
+  if (!chatId || !userId) return null;
+  const chat = await Chat.findByPk(chatId);
+  if (!chat) return null;
+  if (Number(chat.user1Id) !== Number(userId) && Number(chat.user2Id) !== Number(userId)) {
+    return null;
+  }
+  if (chat.status !== 'accepted') return null;
+  return chat;
+};
+
+const emitToGroupMembers = async (io, groupId, event, payload, excludeUserId = null) => {
+  const members = await GroupMember.findAll({ where: { groupId }, attributes: ['userId'] });
+  for (const m of members) {
+    if (excludeUserId && Number(m.userId) === Number(excludeUserId)) continue;
+    io.to(`user:${m.userId}`).to(`user:${String(m.userId)}`).emit(event, payload);
+  }
+};
 
 const onlineUsers = new Map(); // userId -> socketId
 const typingUsers = new Map(); // chatId -> Set of userIds
 const activeCalls = new Map(); // callId -> call details
 const userCallMap = new Map(); // userId -> callId
+const activeGroupCalls = new Map(); // groupId -> group call details
+const userGroupCallMap = new Map(); // userId -> groupId
 
 export const initializeSocket = (io) => {
   io.on('connection', (socket) => {
@@ -69,6 +92,29 @@ export const initializeSocket = (io) => {
           return;
         }
 
+        const chat = await getAcceptedChat(chatId, userId);
+        if (!chat) {
+          socket.emit('message:error', {
+            chatId,
+            error: 'Chat request must be accepted before sending messages',
+          });
+          return;
+        }
+
+        const receiverId = Number(chat.user1Id) === userId ? Number(chat.user2Id) : Number(chat.user1Id);
+        if (await isEitherBlocked(userId, receiverId)) {
+          socket.emit('message:error', {
+            chatId,
+            error: 'Cannot send message because one of you has blocked the other',
+          });
+          return;
+        }
+
+        const expiresAt =
+          chat.disappearingSeconds > 0
+            ? new Date(Date.now() + chat.disappearingSeconds * 1000)
+            : null;
+
         const message = await Message.create({
           chatId,
           senderId: userId,
@@ -80,10 +126,8 @@ export const initializeSocket = (io) => {
           reactions: '[]',
           isDeleted: false,
           isEdited: false,
+          expiresAt,
         });
-
-        const chat = await Chat.findByPk(chatId);
-        const receiverId = chat.user1Id === userId ? chat.user2Id : chat.user1Id;
 
         const messageData = {
           id: message.id,
@@ -97,6 +141,7 @@ export const initializeSocket = (io) => {
           reactions: message.reactions,
           isDeleted: message.isDeleted,
           isEdited: message.isEdited,
+          expiresAt: message.expiresAt,
           createdAt: message.createdAt,
           isRead: false,
         };
@@ -123,11 +168,14 @@ export const initializeSocket = (io) => {
       try {
         const { messageId, chatId, emoji } = data;
         const userId = Number(socket.userId);
+        const chat = await getAcceptedChat(chatId, userId);
+        if (!chat) return;
+
         const user = await User.findByPk(userId);
         const username = user?.username || `User ${userId}`;
 
         const message = await Message.findByPk(messageId);
-        if (!message) return;
+        if (!message || Number(message.chatId) !== Number(chat.id)) return;
 
         let reactions = [];
         try {
@@ -145,9 +193,6 @@ export const initializeSocket = (io) => {
 
         message.reactions = JSON.stringify(reactions);
         await message.save();
-
-        const chat = await Chat.findByPk(chatId);
-        if (!chat) return;
 
         const payload = {
           messageId,
@@ -167,16 +212,15 @@ export const initializeSocket = (io) => {
       try {
         const { messageId, chatId, content } = data;
         const userId = Number(socket.userId);
+        const chat = await getAcceptedChat(chatId, userId);
+        if (!chat) return;
 
         const message = await Message.findByPk(messageId);
-        if (!message || message.senderId !== userId || message.isDeleted) return;
+        if (!message || Number(message.chatId) !== Number(chat.id) || message.senderId !== userId || message.isDeleted) return;
 
         message.content = content;
         message.isEdited = true;
         await message.save();
-
-        const chat = await Chat.findByPk(chatId);
-        if (!chat) return;
 
         const payload = {
           messageId,
@@ -197,9 +241,11 @@ export const initializeSocket = (io) => {
       try {
         const { messageId, chatId } = data;
         const userId = Number(socket.userId);
+        const chat = await getAcceptedChat(chatId, userId);
+        if (!chat) return;
 
         const message = await Message.findByPk(messageId);
-        if (!message || message.senderId !== userId) return;
+        if (!message || Number(message.chatId) !== Number(chat.id) || message.senderId !== userId) return;
 
         message.isDeleted = true;
         message.content = '🚫 This message was deleted';
@@ -207,9 +253,6 @@ export const initializeSocket = (io) => {
         message.fileType = null;
         message.fileName = null;
         await message.save();
-
-        const chat = await Chat.findByPk(chatId);
-        if (!chat) return;
 
         const payload = {
           messageId,
@@ -230,14 +273,15 @@ export const initializeSocket = (io) => {
       try {
         const { messageId, chatId } = data;
         const userId = Number(socket.userId);
+        const chat = await getAcceptedChat(chatId, userId);
+        if (!chat) return;
 
         const message = await Message.findByPk(messageId);
-        if (message && message.senderId !== userId) {
+        if (message && Number(message.chatId) === Number(chat.id) && message.senderId !== userId) {
           message.isRead = true;
           message.readAt = new Date();
           await message.save();
 
-          const chat = await Chat.findByPk(chatId);
           const senderId = message.senderId;
 
           io.to(`user:${senderId}`).to(`user:${String(senderId)}`).emit('message:read-receipt', {
@@ -250,21 +294,209 @@ export const initializeSocket = (io) => {
       }
     });
 
-    // Typing indicator
-    socket.on('typing:start', (data) => {
+    // ==========================================
+    // Group Chat Socket Events
+    // ==========================================
+
+    socket.on('group:message-send', async (data) => {
       try {
-        const { chatId } = data;
+        const { groupId, content, fileUrl, fileType, fileName, replyTo, token, authToken } = data;
+        let userId = Number(socket.userId);
+
+        if ((!userId || isNaN(userId)) && (token || authToken)) {
+          const decoded = verifyToken(token || authToken);
+          if (decoded?.userId) {
+            userId = Number(decoded.userId);
+            socket.userId = userId;
+            socket.join(`user:${userId}`);
+            socket.join(`user:${String(userId)}`);
+          }
+        }
+
+        if (!groupId || (!content && !fileUrl) || !userId || isNaN(userId)) return;
+
+        const membership = await GroupMember.findOne({ where: { groupId, userId } });
+        if (!membership) return;
+
+        const group = await Group.findByPk(groupId);
+        if (!group) return;
+
+        const expiresAt =
+          group.disappearingSeconds > 0
+            ? new Date(Date.now() + group.disappearingSeconds * 1000)
+            : null;
+
+        const created = await GroupMessage.create({
+          groupId,
+          senderId: userId,
+          content: content || null,
+          fileUrl: fileUrl || null,
+          fileType: fileType || null,
+          fileName: fileName || null,
+          replyTo: replyTo ? (typeof replyTo === 'object' ? JSON.stringify(replyTo) : replyTo) : null,
+          reactions: '[]',
+          isDeleted: false,
+          isEdited: false,
+          expiresAt,
+        });
+
+        const sender = await User.findByPk(userId, {
+          attributes: ['id', 'username', 'profilePicture'],
+        });
+
+        const messageData = {
+          id: created.id,
+          groupId: Number(groupId),
+          isGroup: true,
+          senderId: userId,
+          sender: sender ? sender.toJSON() : { id: userId, username: 'User' },
+          content: created.content,
+          fileUrl: created.fileUrl,
+          fileType: created.fileType,
+          fileName: created.fileName,
+          replyTo: created.replyTo,
+          reactions: created.reactions,
+          isDeleted: created.isDeleted,
+          isEdited: created.isEdited,
+          expiresAt: created.expiresAt,
+          createdAt: created.createdAt,
+        };
+
+        await emitToGroupMembers(io, groupId, 'group:message-new', messageData);
+      } catch (error) {
+        console.error('Error in group:message-send:', error);
+      }
+    });
+
+    socket.on('group:message-reaction', async (data) => {
+      try {
+        const { messageId, groupId, emoji } = data;
         const userId = Number(socket.userId);
+        const membership = await GroupMember.findOne({ where: { groupId, userId } });
+        if (!membership) return;
+
+        const user = await User.findByPk(userId);
+        const username = user?.username || `User ${userId}`;
+
+        const message = await GroupMessage.findByPk(messageId);
+        if (!message || Number(message.groupId) !== Number(groupId)) return;
+
+        let reactions = [];
+        try {
+          reactions = message.reactions ? JSON.parse(message.reactions) : [];
+        } catch {
+          reactions = [];
+        }
+
+        const existingIndex = reactions.findIndex((r) => r.userId === userId && r.emoji === emoji);
+        if (existingIndex > -1) {
+          reactions.splice(existingIndex, 1);
+        } else {
+          reactions.push({ emoji, userId, username });
+        }
+
+        message.reactions = JSON.stringify(reactions);
+        await message.save();
+
+        await emitToGroupMembers(io, groupId, 'group:message-reaction-updated', {
+          messageId,
+          groupId: Number(groupId),
+          reactions: message.reactions,
+        });
+      } catch (error) {
+        console.error('Error in group:message-reaction:', error);
+      }
+    });
+
+    socket.on('group:message-edit', async (data) => {
+      try {
+        const { messageId, groupId, content } = data;
+        const userId = Number(socket.userId);
+        const membership = await GroupMember.findOne({ where: { groupId, userId } });
+        if (!membership) return;
+
+        const message = await GroupMessage.findByPk(messageId);
+        if (!message || Number(message.groupId) !== Number(groupId) || message.senderId !== userId || message.isDeleted) return;
+
+        message.content = content;
+        message.isEdited = true;
+        await message.save();
+
+        await emitToGroupMembers(io, groupId, 'group:message-edited', {
+          messageId,
+          groupId: Number(groupId),
+          content: message.content,
+          isEdited: true,
+        });
+      } catch (error) {
+        console.error('Error in group:message-edit:', error);
+      }
+    });
+
+    socket.on('group:message-delete', async (data) => {
+      try {
+        const { messageId, groupId } = data;
+        const userId = Number(socket.userId);
+        const membership = await GroupMember.findOne({ where: { groupId, userId } });
+        if (!membership) return;
+
+        const message = await GroupMessage.findByPk(messageId);
+        if (!message || Number(message.groupId) !== Number(groupId) || message.senderId !== userId) return;
+
+        message.isDeleted = true;
+        message.content = '🚫 This message was deleted';
+        message.fileUrl = null;
+        message.fileType = null;
+        message.fileName = null;
+        await message.save();
+
+        await emitToGroupMembers(io, groupId, 'group:message-deleted', {
+          messageId,
+          groupId: Number(groupId),
+          isDeleted: true,
+          content: message.content,
+        });
+      } catch (error) {
+        console.error('Error in group:message-delete:', error);
+      }
+    });
+
+    // Typing indicator (supports direct chat & group chat)
+    socket.on('typing:start', async (data) => {
+      try {
+        const { chatId, groupId } = data;
+        const userId = Number(socket.userId);
+        if ((!chatId && !groupId) || !userId) return;
+
+        const sender = await User.findByPk(userId, { attributes: ['username'] });
+        const username = sender?.username || 'Someone';
+
+        if (groupId) {
+          const membership = await GroupMember.findOne({ where: { groupId, userId } });
+          if (!membership) return;
+          await emitToGroupMembers(
+            io,
+            groupId,
+            'typing:indicator',
+            { groupId: Number(groupId), isGroup: true, userId, username, isTyping: true },
+            userId
+          );
+          return;
+        }
+
+        const chat = await getAcceptedChat(chatId, userId);
+        if (!chat) return;
 
         if (!typingUsers.has(chatId)) {
           typingUsers.set(chatId, new Set());
         }
-
         typingUsers.get(chatId).add(userId);
 
-        socket.broadcast.emit('typing:indicator', {
+        const otherUserId = Number(chat.user1Id) === userId ? chat.user2Id : chat.user1Id;
+        io.to(`user:${otherUserId}`).to(`user:${String(otherUserId)}`).emit('typing:indicator', {
           chatId,
           userId,
+          username,
           isTyping: true,
         });
       } catch (error) {
@@ -272,18 +504,35 @@ export const initializeSocket = (io) => {
       }
     });
 
-    socket.on('typing:stop', (data) => {
+    socket.on('typing:stop', async (data) => {
       try {
-        const { chatId } = data;
+        const { chatId, groupId } = data;
         const userId = Number(socket.userId);
+        if ((!chatId && !groupId) || !userId) return;
+
+        if (groupId) {
+          const membership = await GroupMember.findOne({ where: { groupId, userId } });
+          if (!membership) return;
+          await emitToGroupMembers(
+            io,
+            groupId,
+            'typing:indicator',
+            { groupId: Number(groupId), isGroup: true, userId, isTyping: false },
+            userId
+          );
+          return;
+        }
 
         if (!typingUsers.has(chatId)) {
           typingUsers.set(chatId, new Set());
         }
-
         typingUsers.get(chatId).delete(userId);
 
-        socket.broadcast.emit('typing:indicator', {
+        const chat = await getAcceptedChat(chatId, userId);
+        if (!chat) return;
+
+        const otherUserId = Number(chat.user1Id) === userId ? chat.user2Id : chat.user1Id;
+        io.to(`user:${otherUserId}`).to(`user:${String(otherUserId)}`).emit('typing:indicator', {
           chatId,
           userId,
           isTyping: false,
@@ -309,6 +558,37 @@ export const initializeSocket = (io) => {
         if (!callerId || !targetUserId) {
           console.warn(`[call:initiate] Missing callerId (${callerId}) or targetUserId (${targetUserId})`);
           socket.emit('call:error', { message: 'Invalid call parameters' });
+          return;
+        }
+
+        // Enforce accepted chat relationship before allowing voice/video calls
+        const callChat = chatId
+          ? await getAcceptedChat(chatId, callerId)
+          : await Chat.findOne({
+              where: {
+                [Op.and]: [
+                  {
+                    [Op.or]: [
+                      { user1Id: callerId, user2Id: targetUserId },
+                      { user1Id: targetUserId, user2Id: callerId },
+                    ],
+                  },
+                  { status: 'accepted' },
+                ],
+              },
+            });
+
+        if (!callChat) {
+          socket.emit('call:error', {
+            message: 'Chat request must be accepted before starting a call',
+          });
+          return;
+        }
+
+        if (await isEitherBlocked(callerId, targetUserId)) {
+          socket.emit('call:error', {
+            message: 'Cannot place a call because one of you has blocked the other',
+          });
           return;
         }
 
@@ -650,12 +930,405 @@ export const initializeSocket = (io) => {
       }
     });
 
+    // ==========================================
+    // Group Audio & Video Call Signaling (Mesh WebRTC)
+    // ==========================================
+
+    const leaveGroupCallForUser = async (targetUserId, onlyIfSocketId = null) => {
+      const uid = Number(targetUserId);
+      const groupId = userGroupCallMap.get(uid);
+      if (!groupId) return;
+
+      const groupCall = activeGroupCalls.get(groupId);
+      if (!groupCall) {
+        userGroupCallMap.delete(uid);
+        return;
+      }
+
+      const participant = groupCall.participants.get(uid);
+      if (onlyIfSocketId && participant?.socketId && participant.socketId !== onlyIfSocketId) {
+        return;
+      }
+
+      groupCall.participants.delete(uid);
+      userGroupCallMap.delete(uid);
+
+      for (const pId of groupCall.participants.keys()) {
+        io.to(`user:${pId}`).to(`user:${String(pId)}`).emit('group:call-participant-left', {
+          groupId,
+          callId: groupCall.callId,
+          userId: uid,
+        });
+      }
+
+      if (groupCall.participants.size === 0) {
+        if (groupCall.timeout) clearTimeout(groupCall.timeout);
+        activeGroupCalls.delete(groupId);
+
+        let durationSeconds = 0;
+        if (groupCall.connectedAt) {
+          durationSeconds = Math.max(0, Math.round((Date.now() - groupCall.connectedAt) / 1000));
+        }
+        const mins = Math.floor(durationSeconds / 60);
+        const secs = durationSeconds % 60;
+        const durationFormatted = `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+
+        await emitToGroupMembers(io, groupId, 'group:call-ended', {
+          groupId,
+          callId: groupCall.callId,
+          duration: durationSeconds,
+          reason: 'Group call ended',
+        });
+
+        try {
+          const isVideo = groupCall.callType === 'video';
+          const content = groupCall.connectedAt
+            ? isVideo
+              ? `📹 Group video call ended • ${durationFormatted}`
+              : `📞 Group voice call ended • ${durationFormatted}`
+            : isVideo
+            ? '📹 Missed group video call'
+            : '📞 Missed group voice call';
+          const fileType = groupCall.connectedAt ? 'call_ended' : 'call_missed';
+
+          const msg = await GroupMessage.create({
+            groupId,
+            senderId: groupCall.startedBy,
+            content,
+            fileType,
+            fileName: null,
+            fileUrl: null,
+          });
+
+          const sender = await User.findByPk(groupCall.startedBy, {
+            attributes: ['id', 'username', 'profilePicture'],
+          });
+
+          await emitToGroupMembers(io, groupId, 'group:message-new', {
+            id: msg.id,
+            groupId,
+            isGroup: true,
+            senderId: groupCall.startedBy,
+            sender: sender ? sender.toJSON() : { id: groupCall.startedBy, username: 'User' },
+            content: msg.content,
+            fileType: msg.fileType,
+            createdAt: msg.createdAt,
+          });
+        } catch (err) {
+          console.error('Error logging group call summary:', err);
+        }
+      }
+    };
+
+    // Start or Join Group Call
+    socket.on('group:call-start', async (data) => {
+      try {
+        const groupId = Number(data?.groupId);
+        const callType = data?.callType === 'video' ? 'video' : 'audio';
+        const callerId = Number(socket.userId);
+
+        if (!groupId || !callerId) {
+          socket.emit('call:error', { message: 'Invalid group call parameters' });
+          return;
+        }
+
+        const membership = await GroupMember.findOne({ where: { groupId, userId: callerId } });
+        if (!membership) {
+          socket.emit('call:error', { message: 'You are not a member of this group' });
+          return;
+        }
+
+        const group = await Group.findByPk(groupId);
+        if (!group) {
+          socket.emit('call:error', { message: 'Group not found' });
+          return;
+        }
+
+        if (userCallMap.has(callerId) || userGroupCallMap.has(callerId)) {
+          socket.emit('call:error', { message: 'You are already in an active call' });
+          return;
+        }
+
+        const user = await User.findByPk(callerId, {
+          attributes: ['id', 'username', 'email', 'profilePicture'],
+        });
+        const callerData = user
+          ? { ...user.toJSON(), profilePic: user.profilePicture }
+          : { id: callerId, username: 'Member' };
+
+        const existingGroupCall = activeGroupCalls.get(groupId);
+        if (existingGroupCall) {
+          // Join the already-active group call!
+          if (existingGroupCall.timeout) {
+            clearTimeout(existingGroupCall.timeout);
+            existingGroupCall.timeout = null;
+          }
+          if (!existingGroupCall.connectedAt) {
+            existingGroupCall.connectedAt = Date.now();
+          }
+
+          const existingParticipants = Array.from(existingGroupCall.participants.values()).map((p) => ({
+            id: p.id,
+            username: p.username,
+            profilePicture: p.profilePicture,
+            profilePic: p.profilePicture,
+            mediaState: p.mediaState,
+          }));
+
+          const newParticipant = {
+            id: callerId,
+            username: callerData.username,
+            profilePicture: callerData.profilePicture,
+            socketId: socket.id,
+            mediaState: { audio: true, video: callType === 'video', screen: false },
+          };
+
+          existingGroupCall.participants.set(callerId, newParticipant);
+          userGroupCallMap.set(callerId, groupId);
+
+          for (const pId of existingGroupCall.participants.keys()) {
+            if (Number(pId) === callerId) continue;
+            io.to(`user:${pId}`).to(`user:${String(pId)}`).emit('group:call-participant-joined', {
+              groupId,
+              callId: existingGroupCall.callId,
+              user: {
+                id: callerId,
+                username: newParticipant.username,
+                profilePicture: newParticipant.profilePicture,
+                profilePic: newParticipant.profilePicture,
+                mediaState: newParticipant.mediaState,
+              },
+            });
+          }
+
+          socket.emit('group:call-joined', {
+            groupId,
+            groupName: group.name,
+            callId: existingGroupCall.callId,
+            callType: existingGroupCall.callType,
+            participants: existingParticipants,
+          });
+          return;
+        }
+
+        const callId = `grpcall_${Date.now()}_${groupId}_${callerId}`;
+        const participants = new Map();
+        participants.set(callerId, {
+          id: callerId,
+          username: callerData.username,
+          profilePicture: callerData.profilePicture,
+          socketId: socket.id,
+          mediaState: { audio: true, video: callType === 'video', screen: false },
+        });
+
+        const groupCall = {
+          callId,
+          groupId,
+          groupName: group.name,
+          callType,
+          startedBy: callerId,
+          caller: callerData,
+          participants,
+          connectedAt: null,
+          createdAt: Date.now(),
+          timeout: null,
+        };
+
+        // Auto-cancel if no one joins within 45s
+        groupCall.timeout = setTimeout(() => {
+          const gc = activeGroupCalls.get(groupId);
+          if (gc && gc.callId === callId && gc.participants.size <= 1 && !gc.connectedAt) {
+            leaveGroupCallForUser(callerId);
+          }
+        }, 45000);
+
+        activeGroupCalls.set(groupId, groupCall);
+        userGroupCallMap.set(callerId, groupId);
+
+        socket.emit('group:call-started', {
+          groupId,
+          groupName: group.name,
+          callId,
+          callType,
+        });
+
+        await emitToGroupMembers(
+          io,
+          groupId,
+          'group:call-incoming',
+          {
+            groupId,
+            groupName: group.name,
+            callId,
+            callType,
+            fromUserId: callerId,
+            caller: callerData,
+          },
+          callerId
+        );
+      } catch (error) {
+        console.error('Error in group:call-start:', error);
+        socket.emit('call:error', { message: 'Failed to start group call' });
+      }
+    });
+
+    // Join an incoming / active Group Call
+    socket.on('group:call-join', async (data) => {
+      try {
+        const groupId = Number(data?.groupId);
+        const userId = Number(socket.userId);
+        const groupCall = activeGroupCalls.get(groupId);
+
+        if (!groupCall || (data?.callId && groupCall.callId !== data.callId)) {
+          socket.emit('call:error', { message: 'Group call has already ended' });
+          return;
+        }
+
+        const membership = await GroupMember.findOne({ where: { groupId, userId } });
+        if (!membership) {
+          socket.emit('call:error', { message: 'Not a group member' });
+          return;
+        }
+
+        if (groupCall.timeout) {
+          clearTimeout(groupCall.timeout);
+          groupCall.timeout = null;
+        }
+        if (!groupCall.connectedAt) {
+          groupCall.connectedAt = Date.now();
+        }
+
+        const user = await User.findByPk(userId, {
+          attributes: ['id', 'username', 'profilePicture'],
+        });
+
+        const existingParticipants = Array.from(groupCall.participants.values())
+          .filter((p) => Number(p.id) !== userId)
+          .map((p) => ({
+            id: p.id,
+            username: p.username,
+            profilePicture: p.profilePicture,
+            profilePic: p.profilePicture,
+            mediaState: p.mediaState,
+          }));
+
+        const newParticipant = {
+          id: userId,
+          username: user?.username || 'Member',
+          profilePicture: user?.profilePicture || null,
+          socketId: socket.id,
+          mediaState: { audio: true, video: groupCall.callType === 'video', screen: false },
+        };
+
+        groupCall.participants.set(userId, newParticipant);
+        userGroupCallMap.set(userId, groupId);
+
+        // Notify existing participants
+        for (const pId of groupCall.participants.keys()) {
+          if (Number(pId) === userId) continue;
+          io.to(`user:${pId}`).to(`user:${String(pId)}`).emit('group:call-participant-joined', {
+            groupId,
+            callId: groupCall.callId,
+            user: {
+              id: userId,
+              username: newParticipant.username,
+              profilePicture: newParticipant.profilePicture,
+              profilePic: newParticipant.profilePicture,
+              mediaState: newParticipant.mediaState,
+            },
+          });
+        }
+
+        // Send existing participants to the joiner
+        socket.emit('group:call-joined', {
+          groupId,
+          groupName: groupCall.groupName,
+          callId: groupCall.callId,
+          callType: groupCall.callType,
+          participants: existingParticipants,
+        });
+      } catch (error) {
+        console.error('Error in group:call-join:', error);
+      }
+    });
+
+    // Decline incoming Group Call (only dismisses for this user)
+    socket.on('group:call-reject', (data) => {
+      // No-op on server room; call remains active for other group members
+      console.log(`[group:call-reject] User ${socket.userId} declined group call ${data?.callId}`);
+    });
+
+    // Relay WebRTC Signal between group call peers
+    socket.on('group:call-signal', (data) => {
+      try {
+        const { groupId, callId, toUserId, signal } = data;
+        const fromUserId = Number(socket.userId);
+        const targetId = Number(toUserId);
+        if (!targetId || !signal) return;
+
+        io.to(`user:${targetId}`).to(`user:${String(targetId)}`).emit('group:call-signal', {
+          groupId: Number(groupId),
+          callId,
+          fromUserId,
+          signal,
+        });
+      } catch (error) {
+        console.error('Error in group:call-signal:', error);
+      }
+    });
+
+    // Broadcast media state change (mute/video/screen) inside group call
+    socket.on('group:call-media-state', (data) => {
+      try {
+        const groupId = Number(data?.groupId);
+        const { callId, mediaType, enabled } = data;
+        const userId = Number(socket.userId);
+        const groupCall = activeGroupCalls.get(groupId);
+        if (!groupCall) return;
+
+        const participant = groupCall.participants.get(userId);
+        if (participant) {
+          participant.mediaState = {
+            ...participant.mediaState,
+            [mediaType]: enabled,
+          };
+        }
+
+        for (const pId of groupCall.participants.keys()) {
+          if (Number(pId) === userId) continue;
+          io.to(`user:${pId}`).to(`user:${String(pId)}`).emit('group:call-media-state', {
+            groupId,
+            callId,
+            fromUserId: userId,
+            mediaType,
+            enabled,
+          });
+        }
+      } catch (error) {
+        console.error('Error in group:call-media-state:', error);
+      }
+    });
+
+    // Leave Group Call
+    socket.on('group:call-leave', async () => {
+      try {
+        const userId = Number(socket.userId);
+        if (userId) {
+          await leaveGroupCallForUser(userId);
+        }
+      } catch (error) {
+        console.error('Error in group:call-leave:', error);
+      }
+    });
+
     // User comes offline / disconnects
     socket.on('disconnect', async () => {
       try {
         const userId = socket.userId ? Number(socket.userId) : null;
 
         if (userId) {
+          await leaveGroupCallForUser(userId, socket.id);
+
           // Only terminate call if THIS socket was the active caller or callee
           if (userCallMap.has(userId)) {
             const callId = userCallMap.get(userId);

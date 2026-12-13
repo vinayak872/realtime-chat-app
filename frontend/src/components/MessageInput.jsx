@@ -1,10 +1,16 @@
 import React, { useContext, useState, useRef, useEffect } from 'react';
 import { ChatContext } from '../context/ChatContext';
-import { messageService } from '../services/api';
+import { groupService, messageService } from '../services/api';
 import { getSocket, socketEvents } from '../services/socket';
 import { playSentMessageSound } from '../utils/chatSounds';
 import VoiceRecorder from './VoiceRecorder';
-import { Paperclip, Send, X, FileText, CornerDownRight, Pencil } from 'lucide-react';
+import { Paperclip, Send, X, FileText, CornerDownRight, Pencil, Smile } from 'lucide-react';
+
+const EMOJI_CATEGORIES = [
+  { label: 'Smileys', emojis: ['😀', '😂', '🥰', '😎', '🤔', '😅', '🥳', '😭', '🤯', '🙌'] },
+  { label: 'Gestures', emojis: ['👍', '👎', '👏', '🙏', '💪', '✌️', '🤝', '👋', '👌', '🫡'] },
+  { label: 'Hearts & Fun', emojis: ['❤️', '🔥', '✨', '🎉', '💯', '🚀', '⚡', '💡', '☕', '✅'] },
+];
 
 const MessageInput = () => {
   const {
@@ -20,10 +26,14 @@ const MessageInput = () => {
   const [isTyping, setIsTyping] = useState(false);
   const [file, setFile] = useState(null);
   const [isUploading, setIsUploading] = useState(false);
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+
   const fileInputRef = useRef(null);
   const textareaRef = useRef(null);
+  const typingTimeoutRef = useRef(null);
 
-  // Sync editing message content into textarea
+  const isGroup = Boolean(currentChat?.isGroup);
+
   useEffect(() => {
     if (editingMessage) {
       setContent(editingMessage.content || '');
@@ -31,63 +41,117 @@ const MessageInput = () => {
     }
   }, [editingMessage]);
 
+  useEffect(() => {
+    setShowEmojiPicker(false);
+    return () => {
+      if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+    };
+  }, [currentChat?.id, isGroup]);
+
   if (!currentChat) return null;
+
+  const emitTyping = (typing) => {
+    const socket = getSocket();
+    if (!socket) return;
+    const payload = isGroup ? { groupId: currentChat.id } : { chatId: currentChat.id };
+    socket.emit(typing ? socketEvents.typingStart : socketEvents.typingStop, payload);
+  };
+
+  const handleTypingStop = () => {
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+    if (isTyping) {
+      setIsTyping(false);
+      emitTyping(false);
+    }
+  };
+
+  const handleTyping = (e) => {
+    setContent(e.target.value);
+    if (!isTyping) {
+      setIsTyping(true);
+      emitTyping(true);
+    }
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+    }
+    typingTimeoutRef.current = setTimeout(() => {
+      setIsTyping(false);
+      emitTyping(false);
+    }, 1500);
+  };
+
+  const handleInsertEmoji = (emoji) => {
+    const input = textareaRef.current;
+    if (input) {
+      const start = input.selectionStart ?? content.length;
+      const end = input.selectionEnd ?? content.length;
+      const updated = content.slice(0, start) + emoji + content.slice(end);
+      setContent(updated);
+      setTimeout(() => {
+        input.focus();
+        input.setSelectionRange(start + emoji.length, start + emoji.length);
+      }, 0);
+    } else {
+      setContent((prev) => prev + emoji);
+    }
+  };
 
   const handleSendVoice = ({ fileUrl, fileType, fileName }) => {
     const token = localStorage.getItem('token');
     const socket = getSocket();
     if (soundEnabled) playSentMessageSound();
 
-    const payload = {
-      chatId: currentChat.id,
-      content: null,
-      fileUrl,
-      fileType,
-      fileName,
-      replyTo: replyingTo
-        ? {
-            id: replyingTo.id,
-            senderName: replyingTo.senderName,
-            content: replyingTo.content,
-            fileName: replyingTo.fileName,
-            fileType: replyingTo.fileType,
-          }
-        : null,
-      token,
-    };
+    const replyPayload = replyingTo
+      ? {
+          id: replyingTo.id,
+          senderName: replyingTo.senderName,
+          content: replyingTo.content,
+          fileName: replyingTo.fileName,
+          fileType: replyingTo.fileType,
+        }
+      : null;
 
-    if (socket && socket.connected) {
-      socket.emit(socketEvents.messageSend, payload);
+    if (isGroup) {
+      const payload = {
+        groupId: currentChat.id,
+        content: null,
+        fileUrl,
+        fileType,
+        fileName,
+        replyTo: replyPayload,
+        token,
+      };
+      if (socket && socket.connected) {
+        socket.emit(socketEvents.groupMessageSend, payload);
+      } else {
+        groupService
+          .sendGroupMessage(currentChat.id, payload)
+          .then((res) => res.data?.data && addMessage(res.data.data))
+          .catch((err) => console.error('Error sending group voice note:', err));
+      }
     } else {
-      messageService
-        .sendMessage(payload)
-        .then((res) => {
-          if (res.data?.data) {
-            addMessage(res.data.data);
-          }
-        })
-        .catch((err) => {
-          console.error('Error sending voice message via fallback:', err);
-        });
+      const payload = {
+        chatId: currentChat.id,
+        content: null,
+        fileUrl,
+        fileType,
+        fileName,
+        replyTo: replyPayload,
+        token,
+      };
+      if (socket && socket.connected) {
+        socket.emit(socketEvents.messageSend, payload);
+      } else {
+        messageService
+          .sendMessage(payload)
+          .then((res) => res.data?.data && addMessage(res.data.data))
+          .catch((err) => console.error('Error sending voice note:', err));
+      }
     }
     setReplyingTo(null);
-  };
-
-  const handleTyping = (e) => {
-    setContent(e.target.value);
-    const socket = getSocket();
-    if (!isTyping) {
-      setIsTyping(true);
-      socket?.emit(socketEvents.typingStart, { chatId: currentChat.id });
-    }
-  };
-
-  const handleTypingStop = () => {
-    if (isTyping) {
-      setIsTyping(false);
-      const socket = getSocket();
-      socket?.emit(socketEvents.typingStop, { chatId: currentChat.id });
-    }
   };
 
   const handleFileSelect = async (e) => {
@@ -113,59 +177,80 @@ const MessageInput = () => {
   const handleSendMessage = () => {
     if ((!content.trim() && !file) || isUploading) return;
     handleTypingStop();
+    setShowEmojiPicker(false);
 
     const token = localStorage.getItem('token');
     const socket = getSocket();
 
-    // Check if submitting an edit
     if (editingMessage) {
-      socket?.emit(socketEvents.messageEdit, {
-        messageId: editingMessage.id,
-        chatId: currentChat.id,
-        content: content.trim(),
-        token,
-      });
+      if (isGroup) {
+        socket?.emit(socketEvents.groupMessageEdit, {
+          messageId: editingMessage.id,
+          groupId: currentChat.id,
+          content: content.trim(),
+          token,
+        });
+      } else {
+        socket?.emit(socketEvents.messageEdit, {
+          messageId: editingMessage.id,
+          chatId: currentChat.id,
+          content: content.trim(),
+          token,
+        });
+      }
       setEditingMessage(null);
       setContent('');
       return;
     }
 
-    // Normal message send
     if (soundEnabled) playSentMessageSound();
 
-    const payload = {
-      chatId: currentChat.id,
-      content: content.trim() || null,
-      fileUrl: file?.fileUrl || null,
-      fileType: file?.fileType || null,
-      fileName: file?.fileName || null,
-      replyTo: replyingTo
-        ? {
-            id: replyingTo.id,
-            senderName: replyingTo.senderName,
-            content: replyingTo.content,
-            fileName: replyingTo.fileName,
-            fileType: replyingTo.fileType,
-          }
-        : null,
-      token,
-    };
+    const replyPayload = replyingTo
+      ? {
+          id: replyingTo.id,
+          senderName: replyingTo.senderName,
+          content: replyingTo.content,
+          fileName: replyingTo.fileName,
+          fileType: replyingTo.fileType,
+        }
+      : null;
 
-    if (socket && socket.connected) {
-      socket.emit(socketEvents.messageSend, payload);
+    if (isGroup) {
+      const payload = {
+        groupId: currentChat.id,
+        content: content.trim() || null,
+        fileUrl: file?.fileUrl || null,
+        fileType: file?.fileType || null,
+        fileName: file?.fileName || null,
+        replyTo: replyPayload,
+        token,
+      };
+      if (socket && socket.connected) {
+        socket.emit(socketEvents.groupMessageSend, payload);
+      } else {
+        groupService
+          .sendGroupMessage(currentChat.id, payload)
+          .then((res) => res.data?.data && addMessage(res.data.data))
+          .catch(() => alert('Failed to send group message.'));
+      }
     } else {
-      // Fallback to REST API if socket is disconnected
-      messageService
-        .sendMessage(payload)
-        .then((res) => {
-          if (res.data?.data) {
-            addMessage(res.data.data);
-          }
-        })
-        .catch((err) => {
-          console.error('Failed to send message via fallback:', err);
-          alert('Failed to send message. Please check your connection.');
-        });
+      const payload = {
+        chatId: currentChat.id,
+        content: content.trim() || null,
+        fileUrl: file?.fileUrl || null,
+        fileType: file?.fileType || null,
+        fileName: file?.fileName || null,
+        replyTo: replyPayload,
+        token,
+      };
+      if (socket && socket.connected) {
+        socket.emit(socketEvents.messageSend, payload);
+      } else {
+        messageService
+          .sendMessage(payload)
+          .then((res) => res.data?.data && addMessage(res.data.data))
+          .catch(() => alert('Failed to send message. Please check your connection.'));
+      }
     }
 
     setContent('');
@@ -183,7 +268,7 @@ const MessageInput = () => {
   const canSend = (content.trim().length > 0 || file) && !isUploading;
 
   return (
-    <div className="border-t border-white/10 bg-[#0F172A]/95 backdrop-blur-xl p-2.5 sm:p-4 pb-safe shrink-0">
+    <div className="border-t border-white/10 bg-[#0F172A]/95 backdrop-blur-xl p-2.5 sm:p-4 pb-safe shrink-0 relative">
       {/* Replying To Banner */}
       {replyingTo && !editingMessage && (
         <div className="mb-2 p-2 px-3 rounded-xl bg-slate-800/90 border-l-4 border-cyan-400 border border-white/10 flex items-center justify-between text-xs text-slate-200 animate-slide-up">
@@ -201,14 +286,13 @@ const MessageInput = () => {
           <button
             onClick={() => setReplyingTo(null)}
             className="p-1 text-slate-400 hover:text-white rounded-lg transition shrink-0 ml-2"
-            title="Cancel reply"
           >
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
 
-      {/* Editing Message Banner */}
+      {/* Editing Banner */}
       {editingMessage && (
         <div className="mb-2 p-2 px-3 rounded-xl bg-slate-800/90 border-l-4 border-emerald-400 border border-white/10 flex items-center justify-between text-xs text-slate-200 animate-slide-up">
           <div className="flex items-center gap-2 truncate">
@@ -221,14 +305,13 @@ const MessageInput = () => {
               setContent('');
             }}
             className="p-1 text-slate-400 hover:text-white rounded-lg transition shrink-0 ml-2"
-            title="Cancel editing"
           >
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
 
-      {/* Uploading Status / Selected File Chip */}
+      {/* Selected File Chip */}
       {(file || isUploading) && (
         <div className="mb-2 p-2 px-3 rounded-xl bg-white/5 border border-white/10 flex items-center justify-between text-xs text-slate-300 animate-slide-up">
           <div className="flex items-center gap-2 truncate">
@@ -248,22 +331,72 @@ const MessageInput = () => {
         </div>
       )}
 
-      {/* Floating Input Row */}
-      <div className="flex items-center gap-1.5 sm:gap-2 bg-[#0B0F19] rounded-2xl p-1.5 border border-white/10 focus-within:border-emerald-500/50 transition-colors">
-        {/* Attachment Button */}
+      {/* Emoji Picker Popover */}
+      {showEmojiPicker && (
+        <div className="absolute bottom-full left-3 mb-2 w-[calc(100vw-1.5rem)] max-w-72 rounded-2xl bg-[#0F172A] border border-white/15 shadow-2xl p-3 z-40 animate-slide-up">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs font-semibold text-slate-300">Emojis</span>
+            <button
+              onClick={() => setShowEmojiPicker(false)}
+              className="p-0.5 text-slate-400 hover:text-white"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="space-y-2.5 max-h-52 overflow-y-auto">
+            {EMOJI_CATEGORIES.map((cat) => (
+              <div key={cat.label}>
+                <p className="text-[10px] text-slate-400 font-semibold uppercase mb-1">{cat.label}</p>
+                <div className="grid grid-cols-5 gap-1">
+                  {cat.emojis.map((em) => (
+                    <button
+                      key={em}
+                      type="button"
+                      onClick={() => handleInsertEmoji(em)}
+                      className="text-lg p-1.5 rounded-lg hover:bg-white/10 transition active:scale-90"
+                    >
+                      {em}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Input Row */}
+      <div className="flex items-center gap-1 sm:gap-1.5 bg-[#0B0F19] rounded-2xl p-1.5 border border-white/10 focus-within:border-emerald-500/50 transition-colors">
         {!editingMessage && (
-          <label className="p-2 text-slate-400 hover:text-emerald-400 hover:bg-white/5 rounded-xl cursor-pointer transition active:scale-95 shrink-0">
-            <Paperclip className="w-5 h-5" />
-            <input
-              ref={fileInputRef}
-              type="file"
-              onChange={handleFileSelect}
-              className="hidden"
-            />
-          </label>
+          <>
+            <button
+              type="button"
+              onClick={() => setShowEmojiPicker((prev) => !prev)}
+              className={`p-2 rounded-xl transition active:scale-95 shrink-0 ${
+                showEmojiPicker
+                  ? 'text-amber-400 bg-amber-500/10'
+                  : 'text-slate-400 hover:text-amber-400 hover:bg-white/5'
+              }`}
+              title="Insert emoji"
+            >
+              <Smile className="w-5 h-5" />
+            </button>
+
+            <label
+              className="p-2 text-slate-400 hover:text-emerald-400 hover:bg-white/5 rounded-xl cursor-pointer transition active:scale-95 shrink-0"
+              title="Attach image, video, or document"
+            >
+              <Paperclip className="w-5 h-5" />
+              <input
+                ref={fileInputRef}
+                type="file"
+                onChange={handleFileSelect}
+                className="hidden"
+              />
+            </label>
+          </>
         )}
 
-        {/* Text Input Area */}
         <textarea
           ref={textareaRef}
           value={content}
@@ -276,14 +409,12 @@ const MessageInput = () => {
           style={{ minHeight: '28px' }}
         />
 
-        {/* Voice Note Recorder Button */}
         {!editingMessage && (
           <VoiceRecorder chatId={currentChat.id} onSent={handleSendVoice} />
         )}
 
-        {/* Send Button */}
         <button
-          onClick={handleSendMessage}
+          onClick={() => handleSendMessage()}
           disabled={!canSend}
           className={`p-2.5 rounded-xl transition-all duration-200 shrink-0 flex items-center justify-center ${
             canSend

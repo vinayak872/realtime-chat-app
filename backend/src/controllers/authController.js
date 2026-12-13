@@ -1,5 +1,6 @@
-import { User } from '../models/index.js';
+import { User, BlockedUser } from '../models/index.js';
 import { generateToken } from '../utils/jwt.js';
+import { resolveUploadedFileUrl } from '../utils/mediaStorage.js';
 import { Op } from 'sequelize';
 import dotenv from 'dotenv';
 
@@ -56,6 +57,7 @@ export const register = async (req, res, next) => {
         username: user.username,
         email: user.email,
         profilePicture: user.profilePicture,
+        bio: user.bio || '',
         status: user.status,
       },
     });
@@ -92,6 +94,7 @@ export const login = async (req, res, next) => {
         username: user.username,
         email: user.email,
         profilePicture: user.profilePicture,
+        bio: user.bio || '',
         status: user.status,
       },
     });
@@ -116,6 +119,7 @@ export const getProfile = async (req, res, next) => {
         username: user.username,
         email: user.email,
         profilePicture: user.profilePicture,
+        bio: user.bio || '',
         status: user.status,
         lastSeen: user.lastSeen,
       },
@@ -154,12 +158,12 @@ export const logout = async (req, res, next) => {
 
 export const updateProfile = async (req, res, next) => {
   try {
-    const { username } = req.body;
-    const userId = req.user.userId;
+    const { username, bio } = req.body;
+    const userId = Number(req.user.userId);
 
     let profilePicture = null;
     if (req.file) {
-      profilePicture = `/uploads/${req.file.filename}`;
+      profilePicture = await resolveUploadedFileUrl(req.file);
     }
 
     const user = await User.findByPk(userId);
@@ -167,12 +171,17 @@ export const updateProfile = async (req, res, next) => {
       return res.status(404).json({ message: 'User not found' });
     }
 
-    if (username) {
-      const existingUser = await User.findOne({ where: { username } });
-      if (existingUser && existingUser.id !== userId) {
+    if (username && username.trim()) {
+      const trimmedUsername = username.trim();
+      const existingUser = await User.findOne({ where: { username: trimmedUsername } });
+      if (existingUser && Number(existingUser.id) !== userId) {
         return res.status(400).json({ message: 'Username already exists' });
       }
-      user.username = username;
+      user.username = trimmedUsername;
+    }
+
+    if (bio !== undefined) {
+      user.bio = String(bio).slice(0, 255);
     }
 
     if (profilePicture) {
@@ -181,15 +190,135 @@ export const updateProfile = async (req, res, next) => {
 
     await user.save();
 
+    const updatedUser = {
+      id: user.id,
+      username: user.username,
+      email: user.email,
+      profilePicture: user.profilePicture,
+      bio: user.bio || '',
+      status: user.status,
+    };
+
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('user:profile-updated', updatedUser);
+    }
+
     res.status(200).json({
       message: 'Profile updated successfully',
-      user: {
-        id: user.id,
-        username: user.username,
-        email: user.email,
-        profilePicture: user.profilePicture,
-        status: user.status,
+      user: updatedUser,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const blockUser = async (req, res, next) => {
+  try {
+    const blockerId = Number(req.user.userId);
+    const blockedId = Number(req.params.userId);
+
+    if (!blockedId || Number.isNaN(blockedId)) {
+      return res.status(400).json({ message: 'Invalid user ID' });
+    }
+
+    if (blockerId === blockedId) {
+      return res.status(400).json({ message: 'Cannot block yourself' });
+    }
+
+    const targetUser = await User.findByPk(blockedId);
+    if (!targetUser) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    await BlockedUser.findOrCreate({
+      where: { blockerId, blockedId },
+      defaults: { blockerId, blockedId },
+    });
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to(`user:${blockerId}`).to(`user:${String(blockerId)}`).emit('user:block-status', {
+        blockerId,
+        blockedId,
+        isBlocked: true,
+      });
+      io.to(`user:${blockedId}`).to(`user:${String(blockedId)}`).emit('user:block-status', {
+        blockerId,
+        blockedId,
+        isBlocked: true,
+      });
+    }
+
+    res.status(200).json({ message: 'User blocked successfully', blockedId });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const unblockUser = async (req, res, next) => {
+  try {
+    const blockerId = Number(req.user.userId);
+    const blockedId = Number(req.params.userId);
+
+    if (!blockedId || Number.isNaN(blockedId)) {
+      return res.status(400).json({ message: 'Invalid user ID' });
+    }
+
+    await BlockedUser.destroy({
+      where: { blockerId, blockedId },
+    });
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to(`user:${blockerId}`).to(`user:${String(blockerId)}`).emit('user:block-status', {
+        blockerId,
+        blockedId,
+        isBlocked: false,
+      });
+      io.to(`user:${blockedId}`).to(`user:${String(blockedId)}`).emit('user:block-status', {
+        blockerId,
+        blockedId,
+        isBlocked: false,
+      });
+    }
+
+    res.status(200).json({ message: 'User unblocked successfully', blockedId });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getBlockedUsers = async (req, res, next) => {
+  try {
+    const userId = Number(req.user.userId);
+
+    const records = await BlockedUser.findAll({
+      where: {
+        [Op.or]: [{ blockerId: userId }, { blockedId: userId }],
       },
+      include: [
+        { as: 'blocked', model: User, attributes: ['id', 'username', 'email', 'profilePicture'] },
+      ],
+    });
+
+    const blockedByMe = [];
+    const blockedMe = [];
+    const blockedUsers = [];
+
+    for (const r of records) {
+      if (Number(r.blockerId) === userId) {
+        blockedByMe.push(Number(r.blockedId));
+        if (r.blocked) blockedUsers.push(r.blocked);
+      } else {
+        blockedMe.push(Number(r.blockerId));
+      }
+    }
+
+    res.status(200).json({
+      blockedByMe,
+      blockedMe,
+      blockedUsers,
     });
   } catch (error) {
     next(error);

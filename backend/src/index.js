@@ -11,6 +11,10 @@ import errorHandler from './middlewares/errorHandler.js';
 import authRoutes from './routes/authRoutes.js';
 import chatRoutes from './routes/chatRoutes.js';
 import messageRoutes from './routes/messageRoutes.js';
+import groupRoutes from './routes/groupRoutes.js';
+import aiRoutes from './routes/aiRoutes.js';
+import { Op } from 'sequelize';
+import { Message, GroupMessage } from './models/index.js';
 import { migrateDatabase } from './utils/migrateDb.js';
 
 dotenv.config();
@@ -55,6 +59,8 @@ app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 app.use('/api/auth', authRoutes);
 app.use('/api/chats', chatRoutes);
 app.use('/api/messages', messageRoutes);
+app.use('/api/groups', groupRoutes);
+app.use('/api/ai', aiRoutes);
 
 // Health check
 app.get('/api/health', (req, res) => {
@@ -110,6 +116,19 @@ const startServer = async () => {
     console.log('Database models synchronized');
 
     await migrateDatabase();
+
+    // Background purge for expired disappearing messages
+    const cleanupExpiredMessages = async () => {
+      try {
+        const now = new Date();
+        await Message.destroy({ where: { expiresAt: { [Op.lte]: now } } });
+        await GroupMessage.destroy({ where: { expiresAt: { [Op.lte]: now } } });
+      } catch (err) {
+        // Ignore transient cleanup errors
+      }
+    };
+    const cleanupTimer = setInterval(cleanupExpiredMessages, 60000);
+    cleanupTimer.unref();
 
     httpServer.listen(PORT, () => {
       console.log(`Server is running on port ${PORT}`);
