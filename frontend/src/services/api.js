@@ -48,6 +48,11 @@ export const groupService = {
       headers: data instanceof FormData ? { 'Content-Type': 'multipart/form-data' } : undefined,
     }),
   getUserGroups: () => api.get('/groups'),
+  discoverGroups: () => api.get('/groups/discover'),
+  requestToJoin: (groupId) => api.post(`/groups/${groupId}/join-request`),
+  getJoinRequests: () => api.get('/groups/join-requests'),
+  approveJoinRequest: (requestId) => api.put(`/groups/join-requests/${requestId}/approve`),
+  rejectJoinRequest: (requestId) => api.put(`/groups/join-requests/${requestId}/reject`),
   updateGroup: (groupId, data) =>
     api.put(`/groups/${groupId}`, data, {
       headers: data instanceof FormData ? { 'Content-Type': 'multipart/form-data' } : undefined,

@@ -2,7 +2,7 @@ import React, { useContext, useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ChatContext } from '../context/ChatContext';
 import { AuthContext } from '../context/AuthContext';
-import { chatService, authService } from '../services/api';
+import { chatService, authService, groupService } from '../services/api';
 import { getSocket, initializeSocket, socketEvents } from '../services/socket';
 import UserAvatar from './UserAvatar';
 import ProfileModal from './ProfileModal';
@@ -49,12 +49,18 @@ const ChatList = () => {
     setChats,
     groups,
     setGroups,
+    discoverableGroups,
+    setDiscoverableGroups,
     incomingRequests,
     setIncomingRequests,
     outgoingRequests,
     setOutgoingRequests,
     rejectedRequests,
     setRejectedRequests,
+    incomingGroupRequests,
+    setIncomingGroupRequests,
+    outgoingGroupRequests,
+    setOutgoingGroupRequests,
     blockedByMe,
     setBlockedByMe,
     setBlockedMe,
@@ -294,6 +300,59 @@ const ChatList = () => {
       );
     };
 
+    const handleGroupDiscoverUpdated = async () => {
+      try {
+        const res = await groupService.discoverGroups();
+        setDiscoverableGroups(res.data.groups || []);
+      } catch {}
+    };
+
+    const handleGroupJoinRequestReceived = (payload) => {
+      setIncomingGroupRequests((prev) =>
+        prev.some((r) => Number(r.id) === Number(payload.id)) ? prev : [payload, ...prev]
+      );
+      showToast(
+        `${payload.user?.username || 'Someone'} requested to join ${payload.groupName || 'your group'}`
+      );
+    };
+
+    const handleGroupJoinRequestApproved = ({ requestId, groupId, group }) => {
+      setIncomingGroupRequests((prev) => prev.filter((r) => Number(r.id) !== Number(requestId)));
+      setOutgoingGroupRequests((prev) => prev.filter((r) => Number(r.id) !== Number(requestId)));
+      setDiscoverableGroups((prev) => prev.filter((g) => Number(g.id) !== Number(groupId)));
+      if (group) {
+        setGroups((prev) =>
+          prev.some((g) => Number(g.id) === Number(group.id)) ? prev : [group, ...prev]
+        );
+        showToast(`Request approved! You joined ${group.name}`);
+      }
+    };
+
+    const handleGroupJoinRequestRejected = ({ requestId, groupId, groupName, userId: targetUid }) => {
+      setIncomingGroupRequests((prev) => prev.filter((r) => Number(r.id) !== Number(requestId)));
+      setOutgoingGroupRequests((prev) => prev.filter((r) => Number(r.id) !== Number(requestId)));
+      setDiscoverableGroups((prev) =>
+        prev.map((g) =>
+          Number(g.id) === Number(groupId) ? { ...g, joinRequestStatus: 'rejected' } : g
+        )
+      );
+      if (Number(targetUid) === Number(user?.id)) {
+        showToast(`Your request to join ${groupName || 'the group'} was declined`, 'error');
+      }
+    };
+
+    const handleGroupJoinRequestCancelled = ({ requestId, groupId }) => {
+      setIncomingGroupRequests((prev) => prev.filter((r) => Number(r.id) !== Number(requestId)));
+      setOutgoingGroupRequests((prev) => prev.filter((r) => Number(r.id) !== Number(requestId)));
+      setDiscoverableGroups((prev) =>
+        prev.map((g) =>
+          Number(g.id) === Number(groupId)
+            ? { ...g, joinRequestStatus: 'none', joinRequestId: null }
+            : g
+        )
+      );
+    };
+
     socket.on(socketEvents.messageNew, handleNewMessage);
     socket.on(socketEvents.groupMessageNew, handleNewGroupMessage);
     socket.on(socketEvents.chatRequestReceived, handleRequestReceived);
@@ -308,6 +367,11 @@ const ChatList = () => {
     socket.on(socketEvents.groupUpdated, handleGroupUpdated);
     socket.on(socketEvents.groupRemoved, handleGroupRemoved);
     socket.on(socketEvents.groupDisappearingUpdated, handleGroupDisappearingUpdated);
+    socket.on(socketEvents.groupDiscoverUpdated, handleGroupDiscoverUpdated);
+    socket.on(socketEvents.groupJoinRequestReceived, handleGroupJoinRequestReceived);
+    socket.on(socketEvents.groupJoinRequestApproved, handleGroupJoinRequestApproved);
+    socket.on(socketEvents.groupJoinRequestRejected, handleGroupJoinRequestRejected);
+    socket.on(socketEvents.groupJoinRequestCancelled, handleGroupJoinRequestCancelled);
 
     return () => {
       socket.off(socketEvents.messageNew, handleNewMessage);
@@ -324,6 +388,11 @@ const ChatList = () => {
       socket.off(socketEvents.groupUpdated, handleGroupUpdated);
       socket.off(socketEvents.groupRemoved, handleGroupRemoved);
       socket.off(socketEvents.groupDisappearingUpdated, handleGroupDisappearingUpdated);
+      socket.off(socketEvents.groupDiscoverUpdated, handleGroupDiscoverUpdated);
+      socket.off(socketEvents.groupJoinRequestReceived, handleGroupJoinRequestReceived);
+      socket.off(socketEvents.groupJoinRequestApproved, handleGroupJoinRequestApproved);
+      socket.off(socketEvents.groupJoinRequestRejected, handleGroupJoinRequestRejected);
+      socket.off(socketEvents.groupJoinRequestCancelled, handleGroupJoinRequestCancelled);
     };
   }, [
     currentChat?.id,
@@ -332,9 +401,12 @@ const ChatList = () => {
     user?.id,
     setChats,
     setGroups,
+    setDiscoverableGroups,
     setIncomingRequests,
     setOutgoingRequests,
     setRejectedRequests,
+    setIncomingGroupRequests,
+    setOutgoingGroupRequests,
     setBlockedByMe,
     setBlockedMe,
     setCurrentChat,
@@ -436,6 +508,77 @@ const ChatList = () => {
     }
   };
 
+  const handleRequestJoinGroup = async (group) => {
+    setPendingActionUserId(`grp_${group.id}`);
+    try {
+      const res = await groupService.requestToJoin(group.id);
+      const req = res.data.request;
+      setDiscoverableGroups((prev) =>
+        prev.map((g) =>
+          Number(g.id) === Number(group.id)
+            ? { ...g, joinRequestId: req?.id, joinRequestStatus: 'pending' }
+            : g
+        )
+      );
+      if (req) {
+        setOutgoingGroupRequests((prev) =>
+          prev.some((r) => Number(r.id) === Number(req.id)) ? prev : [req, ...prev]
+        );
+      }
+      showToast(`Join request sent to ${group.name} admin`);
+    } catch (error) {
+      showToast(error.response?.data?.message || 'Failed to send join request', 'error');
+    } finally {
+      setPendingActionUserId(null);
+    }
+  };
+
+  const handleApproveGroupJoin = async (requestId) => {
+    setPendingActionUserId(`greq_${requestId}`);
+    try {
+      const res = await groupService.approveJoinRequest(requestId);
+      setIncomingGroupRequests((prev) => prev.filter((r) => Number(r.id) !== Number(requestId)));
+      if (res.data?.group) {
+        setGroups((prev) =>
+          prev.map((g) => (Number(g.id) === Number(res.data.group.id) ? res.data.group : g))
+        );
+        if (currentChat?.isGroup && Number(currentChat.id) === Number(res.data.group.id)) {
+          setCurrentChat(res.data.group);
+        }
+      }
+      showToast('Member approved and added to group');
+    } catch (error) {
+      showToast(error.response?.data?.message || 'Failed to approve request', 'error');
+    } finally {
+      setPendingActionUserId(null);
+    }
+  };
+
+  const handleRejectOrCancelGroupJoin = async (requestId, groupId, isCancel = false) => {
+    setPendingActionUserId(`greq_${requestId}`);
+    try {
+      await groupService.rejectJoinRequest(requestId);
+      setIncomingGroupRequests((prev) => prev.filter((r) => Number(r.id) !== Number(requestId)));
+      setOutgoingGroupRequests((prev) => prev.filter((r) => Number(r.id) !== Number(requestId)));
+      setDiscoverableGroups((prev) =>
+        prev.map((g) =>
+          Number(g.id) === Number(groupId)
+            ? {
+                ...g,
+                joinRequestStatus: isCancel ? 'none' : 'rejected',
+                joinRequestId: isCancel ? null : g.joinRequestId,
+              }
+            : g
+        )
+      );
+      showToast(isCancel ? 'Join request cancelled' : 'Join request declined');
+    } catch (error) {
+      showToast(error.response?.data?.message || 'Action failed', 'error');
+    } finally {
+      setPendingActionUserId(null);
+    }
+  };
+
   const handleLogout = async () => {
     try {
       await logout();
@@ -494,7 +637,21 @@ const ChatList = () => {
   const filteredOutgoing = outgoingRequests.filter((r) =>
     r.otherUser?.username?.toLowerCase().includes(searchTerm.toLowerCase())
   );
+  const filteredIncomingGroupReqs = incomingGroupRequests.filter(
+    (r) =>
+      r.user?.username?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      r.groupName?.toLowerCase().includes(searchTerm.toLowerCase())
+  );
+  const filteredOutgoingGroupReqs = outgoingGroupRequests.filter((r) =>
+    r.groupName?.toLowerCase().includes(searchTerm.toLowerCase())
+  );
+  const filteredDiscoverableGroups = discoverableGroups.filter(
+    (g) =>
+      g.name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      g.description?.toLowerCase().includes(searchTerm.toLowerCase())
+  );
 
+  const totalIncomingBadges = incomingRequests.length + incomingGroupRequests.length;
   const totalUnreads = Object.values(unreadCounts).reduce((acc, count) => acc + count, 0);
 
   return (
@@ -591,7 +748,7 @@ const ChatList = () => {
                 ? 'Search chats & groups...'
                 : activeTab === 'requests'
                 ? 'Search requests...'
-                : 'Search people to connect...'
+                : 'Search people & groups...'
             }
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
@@ -682,7 +839,7 @@ const ChatList = () => {
         >
           <Inbox className="w-3.5 h-3.5" />
           <span>Requests</span>
-          {incomingRequests.length > 0 && (
+          {totalIncomingBadges > 0 && (
             <span
               className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
                 activeTab === 'requests'
@@ -690,7 +847,7 @@ const ChatList = () => {
                   : 'bg-amber-500 text-slate-950'
               }`}
             >
-              {incomingRequests.length}
+              {totalIncomingBadges}
             </span>
           )}
         </button>
@@ -704,8 +861,10 @@ const ChatList = () => {
           }`}
         >
           <Users className="w-3.5 h-3.5" />
-          <span>People</span>
-          <span className="text-[10px] opacity-75">({otherUsers.length})</span>
+          <span>Explore</span>
+          <span className="text-[10px] opacity-75">
+            ({otherUsers.length + discoverableGroups.length})
+          </span>
         </button>
       </div>
 
@@ -822,18 +981,76 @@ const ChatList = () => {
             })
           )
         ) : activeTab === 'requests' ? (
-          filteredIncoming.length === 0 && filteredOutgoing.length === 0 ? (
+          filteredIncoming.length === 0 &&
+          filteredOutgoing.length === 0 &&
+          filteredIncomingGroupReqs.length === 0 &&
+          filteredOutgoingGroupReqs.length === 0 ? (
             <div className="flex flex-col items-center justify-center h-64 text-center p-6 text-slate-400">
               <div className="w-12 h-12 rounded-2xl bg-white/5 flex items-center justify-center mb-3">
                 <Inbox className="w-6 h-6 text-slate-500" />
               </div>
               <p className="text-sm font-medium text-slate-300">No pending requests</p>
               <p className="text-xs text-slate-500 mt-1 max-w-[220px]">
-                Go to the &quot;People&quot; tab to send a chat request to someone.
+                Go to the &quot;Explore&quot; tab to send a chat request or join an existing group.
               </p>
             </div>
           ) : (
             <div className="space-y-4 p-1">
+              {/* Group Join Requests (Admin Approvals) */}
+              {filteredIncomingGroupReqs.length > 0 && (
+                <div>
+                  <p className="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-cyan-400">
+                    Group Join Approvals ({filteredIncomingGroupReqs.length})
+                  </p>
+                  <div className="space-y-1.5">
+                    {filteredIncomingGroupReqs.map((req) => (
+                      <div
+                        key={`greq_${req.id}`}
+                        className="p-3 rounded-2xl bg-cyan-500/5 border border-cyan-500/20 flex items-center justify-between gap-2"
+                      >
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <UserAvatar
+                            src={req.user?.profilePicture}
+                            name={req.user?.username}
+                            sizeClass="w-10 h-10"
+                            outerRadius="rounded-xl"
+                            innerRadius="rounded-[10px]"
+                            ringGradient="from-cyan-500 to-indigo-500"
+                          />
+                          <div className="min-w-0">
+                            <h4 className="font-semibold text-sm text-white truncate">
+                              {req.user?.username}
+                            </h4>
+                            <p className="text-[11px] text-cyan-300 truncate">
+                              Wants to join <span className="font-semibold">{req.groupName}</span>
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            onClick={() => handleApproveGroupJoin(req.id)}
+                            disabled={pendingActionUserId === `greq_${req.id}`}
+                            className="px-2.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-semibold flex items-center gap-1 transition disabled:opacity-50"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Approve</span>
+                          </button>
+                          <button
+                            onClick={() => handleRejectOrCancelGroupJoin(req.id, req.groupId, false)}
+                            disabled={pendingActionUserId === `greq_${req.id}`}
+                            className="p-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 transition disabled:opacity-50"
+                            title="Decline"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {filteredIncoming.length > 0 && (
                 <div>
                   <p className="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-amber-400">
@@ -936,102 +1153,221 @@ const ChatList = () => {
                   </div>
                 </div>
               )}
-            </div>
-          )
-        ) : filteredUsers.length === 0 ? (
-          <div className="flex flex-col items-center justify-center h-64 text-center p-6 text-slate-400">
-            <Users className="w-8 h-8 text-slate-500 mb-2" />
-            <p className="text-sm font-medium">No users found</p>
-          </div>
-        ) : (
-          filteredUsers.map((item) => {
-            const rel = getRelationshipForUser(item.id);
-            const isBusy =
-              pendingActionUserId === item.id ||
-              (rel.chat && pendingActionUserId === rel.chat.id);
+              {filteredOutgoingGroupReqs.length > 0 && (
+                <div>
+                  <p className="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    Sent Group Join Requests ({filteredOutgoingGroupReqs.length})
+                  </p>
+                  <div className="space-y-1.5">
+                    {filteredOutgoingGroupReqs.map((req) => (
+                      <div
+                        key={`ogreq_${req.id}`}
+                        className="p-3 rounded-2xl bg-white/5 border border-white/5 flex items-center justify-between gap-2"
+                      >
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <UserAvatar
+                            src={req.groupAvatar}
+                            name={req.groupName}
+                            isGroup
+                            sizeClass="w-10 h-10"
+                            outerRadius="rounded-xl"
+                            innerRadius="rounded-[10px]"
+                            ringGradient="from-cyan-500 to-indigo-500"
+                          />
+                          <div className="min-w-0">
+                            <h4 className="font-semibold text-sm text-white truncate">
+                              {req.groupName}
+                            </h4>
+                            <p className="text-[11px] text-amber-300/80 flex items-center gap-1">
+                              <Clock className="w-3 h-3" /> Waiting for admin approval
+                            </p>
+                          </div>
+                        </div>
 
-            return (
-              <div
-                key={item.id}
-                className="w-full p-3 rounded-2xl flex items-center justify-between gap-2 hover:bg-white/5 transition"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <UserAvatar
-                    src={item.profilePicture}
-                    name={item.username}
-                    isOnline={item.status === 'online'}
-                    sizeClass="w-11 h-11"
-                  />
-                  <div className="min-w-0">
-                    <h4 className="font-semibold text-sm text-white truncate">{item.username}</h4>
-                    <p className="text-xs text-slate-400 truncate">
-                      {item.bio ? (
-                        item.bio
-                      ) : item.status === 'online' ? (
-                        <span className="text-emerald-400">Online</span>
-                      ) : (
-                        item.email
-                      )}
-                    </p>
+                        <button
+                          onClick={() => handleRejectOrCancelGroupJoin(req.id, req.groupId, true)}
+                          disabled={pendingActionUserId === `greq_${req.id}`}
+                          className="px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-rose-500/20 text-slate-300 hover:text-rose-300 text-xs font-medium transition disabled:opacity-50 shrink-0"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ))}
                   </div>
                 </div>
+              )}
+            </div>
+          )
+        ) : (
+          /* Explore Tab: Existing Groups to Join + All Users */
+          <div className="space-y-4 p-1">
+            {filteredDiscoverableGroups.length > 0 && (
+              <div>
+                <p className="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-cyan-400">
+                  Existing Groups ({filteredDiscoverableGroups.length})
+                </p>
+                <div className="space-y-1.5">
+                  {filteredDiscoverableGroups.map((grp) => {
+                    const isBusy =
+                      pendingActionUserId === `grp_${grp.id}` ||
+                      (grp.joinRequestId && pendingActionUserId === `greq_${grp.joinRequestId}`);
+                    return (
+                      <div
+                        key={`disc_${grp.id}`}
+                        className="w-full p-3 rounded-2xl flex items-center justify-between gap-2 bg-white/5 border border-white/5 hover:border-cyan-500/25 transition"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <UserAvatar
+                            src={grp.avatar}
+                            name={grp.name}
+                            isGroup
+                            sizeClass="w-11 h-11"
+                            ringGradient="from-cyan-500 to-indigo-500"
+                          />
+                          <div className="min-w-0">
+                            <h4 className="font-semibold text-sm text-white truncate">{grp.name}</h4>
+                            <p className="text-xs text-slate-400 truncate">
+                              {grp.memberCount} members
+                              {grp.description ? ` • ${grp.description}` : ''}
+                            </p>
+                          </div>
+                        </div>
 
-                {rel.state === 'blocked_by_me' ? (
-                  <button
-                    onClick={() => handleUnblockFromList(item.id)}
-                    disabled={isBusy}
-                    className="px-2.5 py-1.5 rounded-xl bg-rose-500/15 text-rose-300 hover:bg-rose-500/25 text-xs font-semibold flex items-center gap-1 transition shrink-0"
-                  >
-                    <Ban className="w-3.5 h-3.5" />
-                    <span>Unblock</span>
-                  </button>
-                ) : rel.state === 'accepted' ? (
-                  <button
-                    onClick={() => handleOpenAcceptedChat(rel.chat)}
-                    className="px-3 py-1.5 rounded-xl bg-emerald-500/15 text-emerald-400 text-xs font-semibold hover:bg-emerald-500/25 flex items-center gap-1 transition shrink-0"
-                  >
-                    <UserCheck className="w-3.5 h-3.5" />
-                    <span>Chat</span>
-                  </button>
-                ) : rel.state === 'incoming' ? (
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      onClick={() => handleAcceptRequest(rel.chat.id)}
-                      disabled={isBusy}
-                      className="px-2.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-semibold transition disabled:opacity-50"
-                    >
-                      Accept
-                    </button>
-                    <button
-                      onClick={() => handleRejectOrCancelRequest(rel.chat.id, false)}
-                      disabled={isBusy}
-                      className="p-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 transition disabled:opacity-50"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ) : rel.state === 'outgoing' ? (
-                  <button
-                    onClick={() => handleRejectOrCancelRequest(rel.chat.id, true)}
-                    disabled={isBusy}
-                    className="px-2.5 py-1.5 rounded-xl bg-amber-500/10 text-amber-300 hover:bg-rose-500/15 hover:text-rose-300 text-xs font-semibold flex items-center gap-1 transition shrink-0 disabled:opacity-50"
-                  >
-                    <Clock className="w-3.5 h-3.5" />
-                    <span>Requested</span>
-                  </button>
-                ) : (
-                  <button
-                    onClick={() => handleSendRequest(item.id)}
-                    disabled={isBusy}
-                    className="px-3 py-1.5 rounded-xl bg-cyan-500/15 text-cyan-300 hover:bg-cyan-500/25 text-xs font-semibold flex items-center gap-1 transition shrink-0 disabled:opacity-50"
-                  >
-                    <UserPlus className="w-3.5 h-3.5" />
-                    <span>{rel.state === 'rejected' ? 'Send Again' : 'Send Request'}</span>
-                  </button>
-                )}
+                        {grp.joinRequestStatus === 'pending' ? (
+                          <button
+                            onClick={() =>
+                              grp.joinRequestId &&
+                              handleRejectOrCancelGroupJoin(grp.joinRequestId, grp.id, true)
+                            }
+                            disabled={isBusy}
+                            className="px-2.5 py-1.5 rounded-xl bg-amber-500/10 text-amber-300 hover:bg-rose-500/15 hover:text-rose-300 text-xs font-semibold flex items-center gap-1 transition shrink-0 disabled:opacity-50"
+                            title="Click to cancel join request"
+                          >
+                            <Clock className="w-3.5 h-3.5" />
+                            <span>Requested</span>
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => handleRequestJoinGroup(grp)}
+                            disabled={isBusy}
+                            className="px-3 py-1.5 rounded-xl bg-cyan-500/15 text-cyan-300 hover:bg-cyan-500/25 text-xs font-semibold flex items-center gap-1 transition shrink-0 disabled:opacity-50"
+                          >
+                            <UserPlus className="w-3.5 h-3.5" />
+                            <span>
+                              {grp.joinRequestStatus === 'rejected' ? 'Request Again' : 'Join'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
-            );
-          })
+            )}
+
+            <div>
+              {filteredDiscoverableGroups.length > 0 && (
+                <p className="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  People ({filteredUsers.length})
+                </p>
+              )}
+              {filteredUsers.length === 0 ? (
+                <div className="flex flex-col items-center justify-center h-40 text-center p-6 text-slate-400">
+                  <Users className="w-8 h-8 text-slate-500 mb-2" />
+                  <p className="text-sm font-medium">No users found</p>
+                </div>
+              ) : (
+                filteredUsers.map((item) => {
+                  const rel = getRelationshipForUser(item.id);
+                  const isBusy =
+                    pendingActionUserId === item.id ||
+                    (rel.chat && pendingActionUserId === rel.chat.id);
+
+                  return (
+                    <div
+                      key={item.id}
+                      className="w-full p-3 rounded-2xl flex items-center justify-between gap-2 hover:bg-white/5 transition"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <UserAvatar
+                          src={item.profilePicture}
+                          name={item.username}
+                          isOnline={item.status === 'online'}
+                          sizeClass="w-11 h-11"
+                        />
+                        <div className="min-w-0">
+                          <h4 className="font-semibold text-sm text-white truncate">{item.username}</h4>
+                          <p className="text-xs text-slate-400 truncate">
+                            {item.bio ? (
+                              item.bio
+                            ) : item.status === 'online' ? (
+                              <span className="text-emerald-400">Online</span>
+                            ) : (
+                              item.email
+                            )}
+                          </p>
+                        </div>
+                      </div>
+
+                      {rel.state === 'blocked_by_me' ? (
+                        <button
+                          onClick={() => handleUnblockFromList(item.id)}
+                          disabled={isBusy}
+                          className="px-2.5 py-1.5 rounded-xl bg-rose-500/15 text-rose-300 hover:bg-rose-500/25 text-xs font-semibold flex items-center gap-1 transition shrink-0"
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                          <span>Unblock</span>
+                        </button>
+                      ) : rel.state === 'accepted' ? (
+                        <button
+                          onClick={() => handleOpenAcceptedChat(rel.chat)}
+                          className="px-3 py-1.5 rounded-xl bg-emerald-500/15 text-emerald-400 text-xs font-semibold hover:bg-emerald-500/25 flex items-center gap-1 transition shrink-0"
+                        >
+                          <UserCheck className="w-3.5 h-3.5" />
+                          <span>Chat</span>
+                        </button>
+                      ) : rel.state === 'incoming' ? (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            onClick={() => handleAcceptRequest(rel.chat.id)}
+                            disabled={isBusy}
+                            className="px-2.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-semibold transition disabled:opacity-50"
+                          >
+                            Accept
+                          </button>
+                          <button
+                            onClick={() => handleRejectOrCancelRequest(rel.chat.id, false)}
+                            disabled={isBusy}
+                            className="p-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 transition disabled:opacity-50"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ) : rel.state === 'outgoing' ? (
+                        <button
+                          onClick={() => handleRejectOrCancelRequest(rel.chat.id, true)}
+                          disabled={isBusy}
+                          className="px-2.5 py-1.5 rounded-xl bg-amber-500/10 text-amber-300 hover:bg-rose-500/15 hover:text-rose-300 text-xs font-semibold flex items-center gap-1 transition shrink-0 disabled:opacity-50"
+                        >
+                          <Clock className="w-3.5 h-3.5" />
+                          <span>Requested</span>
+                        </button>
+                      ) : (
+                        <button
+                          onClick={() => handleSendRequest(item.id)}
+                          disabled={isBusy}
+                          className="px-3 py-1.5 rounded-xl bg-cyan-500/15 text-cyan-300 hover:bg-cyan-500/25 text-xs font-semibold flex items-center gap-1 transition shrink-0 disabled:opacity-50"
+                        >
+                          <UserPlus className="w-3.5 h-3.5" />
+                          <span>{rel.state === 'rejected' ? 'Send Again' : 'Send Request'}</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
         )}
       </div>
 

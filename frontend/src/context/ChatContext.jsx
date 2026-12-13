@@ -7,9 +7,12 @@ export const ChatProvider = ({ children }) => {
   const { token } = useContext(AuthContext);
   const [chats, setChats] = useState([]);
   const [groups, setGroups] = useState([]);
+  const [discoverableGroups, setDiscoverableGroups] = useState([]);
   const [incomingRequests, setIncomingRequests] = useState([]);
   const [outgoingRequests, setOutgoingRequests] = useState([]);
   const [rejectedRequests, setRejectedRequests] = useState([]);
+  const [incomingGroupRequests, setIncomingGroupRequests] = useState([]);
+  const [outgoingGroupRequests, setOutgoingGroupRequests] = useState([]);
   const [blockedByMe, setBlockedByMe] = useState([]);
   const [blockedMe, setBlockedMe] = useState([]);
   const [currentChat, setCurrentChat] = useState(null);
@@ -116,12 +119,18 @@ export const ChatProvider = ({ children }) => {
         setChats,
         groups,
         setGroups,
+        discoverableGroups,
+        setDiscoverableGroups,
         incomingRequests,
         setIncomingRequests,
         outgoingRequests,
         setOutgoingRequests,
         rejectedRequests,
         setRejectedRequests,
+        incomingGroupRequests,
+        setIncomingGroupRequests,
+        outgoingGroupRequests,
+        setOutgoingGroupRequests,
         blockedByMe,
         setBlockedByMe,
         blockedMe,

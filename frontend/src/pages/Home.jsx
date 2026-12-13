@@ -13,9 +13,12 @@ const Home = () => {
     currentChat,
     setChats,
     setGroups,
+    setDiscoverableGroups,
     setIncomingRequests,
     setOutgoingRequests,
     setRejectedRequests,
+    setIncomingGroupRequests,
+    setOutgoingGroupRequests,
     setBlockedByMe,
     setBlockedMe,
   } = useContext(ChatContext);
@@ -28,10 +31,12 @@ const Home = () => {
 
     const fetchInitialData = async () => {
       try {
-        const [chatsRes, requestsRes, groupsRes, blockedRes] = await Promise.all([
+        const [chatsRes, requestsRes, groupsRes, discoverRes, grpReqRes, blockedRes] = await Promise.all([
           chatService.getUserChats(),
           chatService.getChatRequests(),
           groupService.getUserGroups(),
+          groupService.discoverGroups(),
+          groupService.getJoinRequests(),
           authService.getBlockedUsers(),
         ]);
         setChats(chatsRes.data.chats || []);
@@ -39,6 +44,9 @@ const Home = () => {
         setOutgoingRequests(requestsRes.data.outgoing || []);
         setRejectedRequests(requestsRes.data.rejected || []);
         setGroups(groupsRes.data.groups || []);
+        setDiscoverableGroups(discoverRes.data.groups || []);
+        setIncomingGroupRequests(grpReqRes.data.incoming || []);
+        setOutgoingGroupRequests(grpReqRes.data.outgoing || []);
         setBlockedByMe(blockedRes.data.blockedByMe || []);
         setBlockedMe(blockedRes.data.blockedMe || []);
       } catch (error) {
@@ -53,9 +61,12 @@ const Home = () => {
     token,
     setChats,
     setGroups,
+    setDiscoverableGroups,
     setIncomingRequests,
     setOutgoingRequests,
     setRejectedRequests,
+    setIncomingGroupRequests,
+    setOutgoingGroupRequests,
     setBlockedByMe,
     setBlockedMe,
   ]);

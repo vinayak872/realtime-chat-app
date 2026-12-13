@@ -94,6 +94,11 @@ export const socketEvents = {
   groupMessageDelete: 'group:message-delete',
   groupMessageDeleted: 'group:message-deleted',
   groupDisappearingUpdated: 'group:disappearing-updated',
+  groupDiscoverUpdated: 'group:discover-updated',
+  groupJoinRequestReceived: 'group:join-request-received',
+  groupJoinRequestApproved: 'group:join-request-approved',
+  groupJoinRequestRejected: 'group:join-request-rejected',
+  groupJoinRequestCancelled: 'group:join-request-cancelled',
   // Call events
   callInitiate: 'call:initiate',
   callIncoming: 'call:incoming',

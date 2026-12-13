@@ -1,4 +1,4 @@
-import { Group, GroupMember, GroupMessage, User } from '../models/index.js';
+import { Group, GroupMember, GroupMessage, GroupJoinRequest, User } from '../models/index.js';
 import { Op } from 'sequelize';
 import { resolveUploadedFileUrl } from '../utils/mediaStorage.js';
 
@@ -115,6 +115,7 @@ export const createGroup = async (req, res, next) => {
         const memberFormatted = await formatGroupForUser(group, uid);
         io.to(`user:${uid}`).to(`user:${String(uid)}`).emit('group:created', memberFormatted);
       }
+      io.emit('group:discover-updated');
     }
 
     res.status(201).json({
@@ -332,6 +333,7 @@ export const deleteGroup = async (req, res, next) => {
 
     const members = await GroupMember.findAll({ where: { groupId }, attributes: ['userId'] });
 
+    await GroupJoinRequest.destroy({ where: { groupId } });
     await GroupMessage.destroy({ where: { groupId } });
     await GroupMember.destroy({ where: { groupId } });
     await group.destroy();
@@ -344,6 +346,7 @@ export const deleteGroup = async (req, res, next) => {
           deletedBy: userId,
         });
       }
+      io.emit('group:discover-updated');
     }
 
     res.status(200).json({ message: 'Group deleted successfully', groupId });
@@ -425,8 +428,10 @@ export const removeGroupMember = async (req, res, next) => {
     }
 
     if (remaining.length === 0) {
+      await GroupJoinRequest.destroy({ where: { groupId } });
       await GroupMessage.destroy({ where: { groupId } });
       await group.destroy();
+      if (io) io.emit('group:discover-updated');
       return res.status(200).json({ message: 'Group deleted as no members remain', groupDeleted: true });
     }
 
@@ -505,6 +510,339 @@ export const updateGroupDisappearing = async (req, res, next) => {
     }
 
     res.status(200).json({ message: 'Group disappearing timer updated', disappearingSeconds: seconds });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Discover existing groups that the user has NOT joined yet
+export const discoverGroups = async (req, res, next) => {
+  try {
+    const userId = Number(req.user.userId);
+
+    const myMemberships = await GroupMember.findAll({
+      where: { userId },
+      attributes: ['groupId'],
+    });
+    const myGroupIds = myMemberships.map((m) => Number(m.groupId));
+
+    const whereClause = myGroupIds.length > 0 ? { id: { [Op.notIn]: myGroupIds } } : {};
+
+    const groups = await Group.findAll({
+      where: whereClause,
+      include: [
+        { as: 'admin', model: User, attributes: ['id', 'username', 'profilePicture'] },
+        { as: 'members', model: GroupMember, attributes: ['id', 'userId'] },
+      ],
+      order: [['createdAt', 'DESC']],
+    });
+
+    const myRequests = await GroupJoinRequest.findAll({
+      where: { userId },
+    });
+    const reqByGroupId = new Map();
+    for (const r of myRequests) {
+      reqByGroupId.set(Number(r.groupId), r);
+    }
+
+    const formatted = groups.map((g) => {
+      const existingReq = reqByGroupId.get(Number(g.id));
+      return {
+        id: g.id,
+        name: g.name,
+        description: g.description || '',
+        avatar: g.avatar || null,
+        adminId: g.adminId,
+        admin: g.admin || null,
+        memberCount: g.members?.length || 0,
+        joinRequestId: existingReq?.id || null,
+        joinRequestStatus: existingReq?.status || 'none',
+        createdAt: g.createdAt,
+      };
+    });
+
+    res.status(200).json({ groups: formatted });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Request to join an existing group
+export const requestToJoinGroup = async (req, res, next) => {
+  try {
+    const groupId = Number(req.params.groupId);
+    const userId = Number(req.user.userId);
+
+    const group = await Group.findByPk(groupId);
+    if (!group) {
+      return res.status(404).json({ message: 'Group not found' });
+    }
+
+    const existingMember = await GroupMember.findOne({ where: { groupId, userId } });
+    if (existingMember) {
+      return res.status(400).json({ message: 'You are already a member of this group' });
+    }
+
+    let joinReq = await GroupJoinRequest.findOne({ where: { groupId, userId } });
+    if (joinReq) {
+      if (joinReq.status === 'pending') {
+        return res.status(200).json({
+          message: 'Join request already pending',
+          request: joinReq,
+        });
+      }
+      joinReq.status = 'pending';
+      await joinReq.save();
+    } else {
+      joinReq = await GroupJoinRequest.create({
+        groupId,
+        userId,
+        status: 'pending',
+      });
+    }
+
+    const requester = await User.findByPk(userId, {
+      attributes: ['id', 'username', 'email', 'profilePicture'],
+    });
+
+    const payload = {
+      id: joinReq.id,
+      groupId: group.id,
+      groupName: group.name,
+      groupAvatar: group.avatar || null,
+      userId,
+      status: 'pending',
+      user: requester ? requester.toJSON() : { id: userId, username: 'User' },
+      group: { id: group.id, name: group.name, avatar: group.avatar || null },
+      createdAt: joinReq.createdAt,
+    };
+
+    const io = req.app.get('io');
+    if (io) {
+      // Notify group admin immediately for approval
+      io.to(`user:${group.adminId}`)
+        .to(`user:${String(group.adminId)}`)
+        .emit('group:join-request-received', payload);
+    }
+
+    res.status(201).json({
+      message: 'Join request sent to group admin',
+      request: payload,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Get incoming join requests (for groups I admin) and outgoing join requests (I sent)
+export const getGroupJoinRequests = async (req, res, next) => {
+  try {
+    const userId = Number(req.user.userId);
+
+    const adminMemberships = await GroupMember.findAll({
+      where: { userId, role: 'admin' },
+      attributes: ['groupId'],
+    });
+    const adminGroupIds = adminMemberships.map((m) => Number(m.groupId));
+
+    let incoming = [];
+    if (adminGroupIds.length > 0) {
+      const incomingRows = await GroupJoinRequest.findAll({
+        where: {
+          groupId: { [Op.in]: adminGroupIds },
+          status: 'pending',
+        },
+        include: [
+          { as: 'group', model: Group, attributes: ['id', 'name', 'avatar'] },
+          { as: 'user', model: User, attributes: ['id', 'username', 'email', 'profilePicture'] },
+        ],
+        order: [['createdAt', 'DESC']],
+      });
+      incoming = incomingRows.map((r) => ({
+        id: r.id,
+        groupId: r.groupId,
+        groupName: r.group?.name || 'Group',
+        groupAvatar: r.group?.avatar || null,
+        userId: r.userId,
+        status: r.status,
+        group: r.group,
+        user: r.user,
+        createdAt: r.createdAt,
+      }));
+    }
+
+    const outgoingRows = await GroupJoinRequest.findAll({
+      where: { userId, status: 'pending' },
+      include: [{ as: 'group', model: Group, attributes: ['id', 'name', 'avatar', 'description'] }],
+      order: [['createdAt', 'DESC']],
+    });
+
+    const outgoing = outgoingRows.map((r) => ({
+      id: r.id,
+      groupId: r.groupId,
+      groupName: r.group?.name || 'Group',
+      groupAvatar: r.group?.avatar || null,
+      userId: r.userId,
+      status: r.status,
+      group: r.group,
+      createdAt: r.createdAt,
+    }));
+
+    res.status(200).json({ incoming, outgoing });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Admin approves a group join request
+export const approveGroupJoinRequest = async (req, res, next) => {
+  try {
+    const requestId = Number(req.params.requestId);
+    const adminUserId = Number(req.user.userId);
+
+    const joinReq = await GroupJoinRequest.findByPk(requestId);
+    if (!joinReq) {
+      return res.status(404).json({ message: 'Join request not found' });
+    }
+
+    const group = await Group.findByPk(joinReq.groupId);
+    if (!group) {
+      return res.status(404).json({ message: 'Group not found' });
+    }
+
+    const adminMembership = await GroupMember.findOne({
+      where: { groupId: group.id, userId: adminUserId, role: 'admin' },
+    });
+    if (!adminMembership) {
+      return res.status(403).json({ message: 'Only group admins can approve join requests' });
+    }
+
+    if (joinReq.status === 'approved') {
+      const formatted = await formatGroupForUser(group, adminUserId);
+      return res.status(200).json({ message: 'Request already approved', group: formatted });
+    }
+
+    joinReq.status = 'approved';
+    await joinReq.save();
+
+    await GroupMember.findOrCreate({
+      where: { groupId: group.id, userId: joinReq.userId },
+      defaults: { groupId: group.id, userId: joinReq.userId, role: 'member' },
+    });
+
+    const requester = await User.findByPk(joinReq.userId, {
+      attributes: ['id', 'username', 'profilePicture'],
+    });
+
+    // Log welcome message in group chat
+    const joinMsg = await GroupMessage.create({
+      groupId: group.id,
+      senderId: joinReq.userId,
+      content: `👋 ${requester?.username || 'A new member'} joined the group`,
+      reactions: '[]',
+      isDeleted: false,
+      isEdited: false,
+    });
+
+    const adminFormattedGroup = await formatGroupForUser(group, adminUserId);
+    const requesterFormattedGroup = await formatGroupForUser(group, joinReq.userId);
+
+    const io = req.app.get('io');
+    if (io) {
+      // Send newly unlocked group to requester
+      io.to(`user:${joinReq.userId}`)
+        .to(`user:${String(joinReq.userId)}`)
+        .emit('group:join-request-approved', {
+          requestId: joinReq.id,
+          groupId: group.id,
+          userId: joinReq.userId,
+          group: requesterFormattedGroup,
+        });
+
+      // Update all group members & emit welcome message
+      for (const m of adminFormattedGroup.members) {
+        const memberGroup = await formatGroupForUser(group, m.id);
+        io.to(`user:${m.id}`).to(`user:${String(m.id)}`).emit('group:updated', memberGroup);
+        io.to(`user:${m.id}`).to(`user:${String(m.id)}`).emit('group:message-new', {
+          id: joinMsg.id,
+          groupId: group.id,
+          isGroup: true,
+          senderId: joinReq.userId,
+          sender: requester ? requester.toJSON() : { id: joinReq.userId, username: 'Member' },
+          content: joinMsg.content,
+          reactions: '[]',
+          isDeleted: false,
+          isEdited: false,
+          createdAt: joinMsg.createdAt,
+        });
+      }
+    }
+
+    res.status(200).json({
+      message: 'Join request approved',
+      requestId: joinReq.id,
+      group: adminFormattedGroup,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Admin declines OR requester cancels a group join request
+export const rejectGroupJoinRequest = async (req, res, next) => {
+  try {
+    const requestId = Number(req.params.requestId);
+    const userId = Number(req.user.userId);
+
+    const joinReq = await GroupJoinRequest.findByPk(requestId);
+    if (!joinReq) {
+      return res.status(404).json({ message: 'Join request not found' });
+    }
+
+    const group = await Group.findByPk(joinReq.groupId);
+    if (!group) {
+      return res.status(404).json({ message: 'Group not found' });
+    }
+
+    const isRequesterCancelling = Number(joinReq.userId) === userId;
+    const isAdmin = Boolean(
+      await GroupMember.findOne({ where: { groupId: group.id, userId, role: 'admin' } })
+    );
+
+    if (!isRequesterCancelling && !isAdmin) {
+      return res.status(403).json({ message: 'Unauthorized to update this join request' });
+    }
+
+    const io = req.app.get('io');
+
+    if (isRequesterCancelling) {
+      const requesterId = Number(joinReq.userId);
+      await joinReq.destroy();
+
+      if (io) {
+        const payload = { requestId, groupId: group.id, userId: requesterId };
+        io.to(`user:${group.adminId}`).to(`user:${String(group.adminId)}`).emit('group:join-request-cancelled', payload);
+        io.to(`user:${requesterId}`).to(`user:${String(requesterId)}`).emit('group:join-request-cancelled', payload);
+      }
+
+      return res.status(200).json({ message: 'Join request cancelled', action: 'cancelled', requestId });
+    }
+
+    joinReq.status = 'rejected';
+    await joinReq.save();
+
+    if (io) {
+      const payload = {
+        requestId,
+        groupId: group.id,
+        groupName: group.name,
+        userId: Number(joinReq.userId),
+      };
+      io.to(`user:${joinReq.userId}`).to(`user:${String(joinReq.userId)}`).emit('group:join-request-rejected', payload);
+      io.to(`user:${group.adminId}`).to(`user:${String(group.adminId)}`).emit('group:join-request-rejected', payload);
+    }
+
+    res.status(200).json({ message: 'Join request declined', action: 'rejected', requestId });
   } catch (error) {
     next(error);
   }

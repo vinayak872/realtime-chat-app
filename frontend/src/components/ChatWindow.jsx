@@ -52,6 +52,8 @@ const ChatWindow = () => {
     setIncomingRequests,
     setOutgoingRequests,
     setRejectedRequests,
+    incomingGroupRequests,
+    setIncomingGroupRequests,
     blockedByMe,
     setBlockedByMe,
     blockedMe,
@@ -497,6 +499,40 @@ const ChatWindow = () => {
   const isOnline = !isGroup && currentChat.otherUser?.status === 'online';
   const isSentByMe = Number(currentChat?.requesterId) === Number(user?.id);
   const canEditDisappearing = !isGroup || Number(currentChat.adminId) === Number(user?.id);
+  const isGroupAdmin = isGroup && Number(currentChat.adminId) === Number(user?.id);
+  const pendingGroupJoinRequests = isGroupAdmin
+    ? incomingGroupRequests.filter((r) => Number(r.groupId) === Number(currentChat.id))
+    : [];
+
+  const handleApproveGroupRequestInWindow = async (requestId) => {
+    setRequestBusy(true);
+    try {
+      const res = await groupService.approveJoinRequest(requestId);
+      setIncomingGroupRequests((prev) => prev.filter((r) => Number(r.id) !== Number(requestId)));
+      if (res.data?.group) {
+        setGroups((prev) =>
+          prev.map((g) => (Number(g.id) === Number(res.data.group.id) ? res.data.group : g))
+        );
+        setCurrentChat(res.data.group);
+      }
+    } catch (err) {
+      console.error('Failed to approve join request:', err);
+    } finally {
+      setRequestBusy(false);
+    }
+  };
+
+  const handleRejectGroupRequestInWindow = async (requestId) => {
+    setRequestBusy(true);
+    try {
+      await groupService.rejectJoinRequest(requestId);
+      setIncomingGroupRequests((prev) => prev.filter((r) => Number(r.id) !== Number(requestId)));
+    } catch (err) {
+      console.error('Failed to decline join request:', err);
+    } finally {
+      setRequestBusy(false);
+    }
+  };
   const title = isGroup ? currentChat.name : currentChat.otherUser?.username;
   const avatarSrc = isGroup ? currentChat.avatar : currentChat.otherUser?.profilePicture;
 
@@ -767,6 +803,40 @@ const ChatWindow = () => {
           >
             <X className="w-4 h-4" />
           </button>
+        </div>
+      )}
+
+      {/* Admin Join Approval Banner inside Group Chat */}
+      {isAccepted && pendingGroupJoinRequests.length > 0 && (
+        <div className="px-3 sm:px-4 py-2 bg-cyan-950/60 border-b border-cyan-500/25 flex flex-wrap items-center justify-between gap-2 z-10 animate-slide-down">
+          <div className="flex items-center gap-2 text-xs text-cyan-200 min-w-0">
+            <UserPlus className="w-4 h-4 text-cyan-400 shrink-0" />
+            <span className="truncate">
+              <strong className="text-white">
+                {pendingGroupJoinRequests[0].user?.username || 'Someone'}
+              </strong>{' '}
+              wants to join this group
+              {pendingGroupJoinRequests.length > 1 &&
+                ` (+${pendingGroupJoinRequests.length - 1} more)`}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              onClick={() => handleApproveGroupRequestInWindow(pendingGroupJoinRequests[0].id)}
+              disabled={requestBusy}
+              className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-semibold flex items-center gap-1 transition disabled:opacity-50"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>Approve</span>
+            </button>
+            <button
+              onClick={() => handleRejectGroupRequestInWindow(pendingGroupJoinRequests[0].id)}
+              disabled={requestBusy}
+              className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 text-xs font-semibold transition disabled:opacity-50"
+            >
+              Decline
+            </button>
+          </div>
         </div>
       )}
 

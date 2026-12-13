@@ -5,6 +5,7 @@ import BlockedUser from './BlockedUser.js';
 import Group from './Group.js';
 import GroupMember from './GroupMember.js';
 import GroupMessage from './GroupMessage.js';
+import GroupJoinRequest from './GroupJoinRequest.js';
 
 // User associations
 User.hasMany(Chat, { as: 'initiatedChats', foreignKey: 'user1Id' });
@@ -31,6 +32,7 @@ BlockedUser.belongsTo(User, { as: 'blocked', foreignKey: 'blockedId' });
 Group.belongsTo(User, { as: 'admin', foreignKey: 'adminId' });
 Group.hasMany(GroupMember, { as: 'members', foreignKey: 'groupId', onDelete: 'CASCADE' });
 Group.hasMany(GroupMessage, { as: 'messages', foreignKey: 'groupId', onDelete: 'CASCADE' });
+Group.hasMany(GroupJoinRequest, { as: 'joinRequests', foreignKey: 'groupId', onDelete: 'CASCADE' });
 
 GroupMember.belongsTo(Group, { as: 'group', foreignKey: 'groupId' });
 GroupMember.belongsTo(User, { as: 'user', foreignKey: 'userId' });
@@ -38,4 +40,8 @@ GroupMember.belongsTo(User, { as: 'user', foreignKey: 'userId' });
 GroupMessage.belongsTo(Group, { as: 'group', foreignKey: 'groupId' });
 GroupMessage.belongsTo(User, { as: 'sender', foreignKey: 'senderId' });
 
-export { User, Chat, Message, BlockedUser, Group, GroupMember, GroupMessage };
+GroupJoinRequest.belongsTo(Group, { as: 'group', foreignKey: 'groupId' });
+GroupJoinRequest.belongsTo(User, { as: 'user', foreignKey: 'userId' });
+User.hasMany(GroupJoinRequest, { as: 'groupJoinRequests', foreignKey: 'userId' });
+
+export { User, Chat, Message, BlockedUser, Group, GroupMember, GroupMessage, GroupJoinRequest };

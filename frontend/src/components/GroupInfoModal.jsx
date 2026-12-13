@@ -14,11 +14,17 @@ import {
   Camera,
   Save,
   Search,
+  Check,
 } from 'lucide-react';
 
 const GroupInfoModal = ({ group, onClose }) => {
   const { user } = useContext(AuthContext);
-  const { setGroups, setCurrentChat } = useContext(ChatContext);
+  const {
+    setGroups,
+    setCurrentChat,
+    incomingGroupRequests,
+    setIncomingGroupRequests,
+  } = useContext(ChatContext);
   const [allUsers, setAllUsers] = useState([]);
   const [showAdd, setShowAdd] = useState(false);
   const [memberSearch, setMemberSearch] = useState('');
@@ -156,6 +162,42 @@ const GroupInfoModal = ({ group, onClose }) => {
       setBusy(false);
     }
   };
+
+  const handleApproveJoin = async (requestId) => {
+    setBusy(true);
+    setError('');
+    try {
+      const res = await groupService.approveJoinRequest(requestId);
+      setIncomingGroupRequests((prev) => prev.filter((r) => Number(r.id) !== Number(requestId)));
+      if (res.data?.group) {
+        setGroups((prev) =>
+          prev.map((g) => (Number(g.id) === Number(group.id) ? res.data.group : g))
+        );
+        setCurrentChat(res.data.group);
+      }
+    } catch (err) {
+      setError(err.response?.data?.message || 'Failed to approve request');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeclineJoin = async (requestId) => {
+    setBusy(true);
+    setError('');
+    try {
+      await groupService.rejectJoinRequest(requestId);
+      setIncomingGroupRequests((prev) => prev.filter((r) => Number(r.id) !== Number(requestId)));
+    } catch (err) {
+      setError(err.response?.data?.message || 'Failed to decline request');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pendingJoinReqs = isAdmin
+    ? incomingGroupRequests.filter((r) => Number(r.groupId) === Number(group.id))
+    : [];
 
   const nonMembers = allUsers
     .filter((u) => !memberIds.has(Number(u.id)))
@@ -298,6 +340,55 @@ const GroupInfoModal = ({ group, onClose }) => {
                 <p className="text-xs text-slate-400 truncate">
                   {group.description || 'No description'}
                 </p>
+              </div>
+            </div>
+          )}
+
+          {/* Pending Join Requests (Admin Only) */}
+          {isAdmin && pendingJoinReqs.length > 0 && (
+            <div className="p-3 rounded-2xl bg-cyan-500/10 border border-cyan-500/25 space-y-2">
+              <p className="text-[11px] font-semibold text-cyan-300 uppercase tracking-wider">
+                Pending Join Requests ({pendingJoinReqs.length})
+              </p>
+              <div className="space-y-1.5">
+                {pendingJoinReqs.map((req) => (
+                  <div
+                    key={req.id}
+                    className="flex items-center justify-between gap-2 bg-[#0B0F19]/80 p-2 rounded-xl"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <UserAvatar
+                        src={req.user?.profilePicture}
+                        name={req.user?.username}
+                        sizeClass="w-7 h-7"
+                        outerRadius="rounded-lg"
+                        innerRadius="rounded-[6px]"
+                        textSize="text-[11px]"
+                      />
+                      <span className="text-xs font-medium text-white truncate">
+                        {req.user?.username}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        onClick={() => handleApproveJoin(req.id)}
+                        disabled={busy}
+                        className="px-2 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white text-[11px] font-semibold flex items-center gap-1"
+                      >
+                        <Check className="w-3 h-3" />
+                        <span>Approve</span>
+                      </button>
+                      <button
+                        onClick={() => handleDeclineJoin(req.id)}
+                        disabled={busy}
+                        className="p-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-400"
+                        title="Decline"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
           )}
